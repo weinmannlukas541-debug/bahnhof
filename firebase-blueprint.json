@@ -1,0 +1,337 @@
+{
+  "entities": {
+    "StationConfig": {
+      "title": "StationConfig",
+      "description": "Global railway station settings, track count, operators, train types, and announcement defaults.",
+      "type": "object",
+      "properties": {
+        "stationName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "stationCode": { "type": "string", "minLength": 1, "maxLength": 16 },
+        "platformCount": { "type": "integer" },
+        "defaultLanguage": { "type": "string", "enum": ["de", "en"] },
+        "operators": { "type": "array" },
+        "trainTypes": { "type": "array" },
+        "announcementDefaults": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["stationName", "stationCode", "platformCount", "defaultLanguage", "operators", "trainTypes", "announcementDefaults", "updatedAt", "updatedBy"]
+    },
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Authenticated station user profile and role assignment.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "staff", "display"] },
+        "active": { "type": "boolean" },
+        "terminalName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "active", "createdAt", "updatedAt"]
+    },
+    "RoleGrant": {
+      "title": "RoleGrant",
+      "description": "Pre-authorized role invitation by email key managed by administrators.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "role": { "type": "string", "enum": ["admin", "staff", "display"] },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "terminalName": { "type": "string", "maxLength": 120 },
+        "grantedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "role", "grantedBy", "createdAt"]
+    },
+    "RailwayLine": {
+      "title": "RailwayLine",
+      "description": "Configured railway line with color, operator, and ordered stops.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "code": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "trainType": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "operator": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "color": { "type": "string", "maxLength": 24 },
+        "textColor": { "type": "string", "maxLength": 24 },
+        "stops": { "type": "array" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "code", "name", "trainType", "operator", "color", "textColor", "stops", "active", "createdAt", "updatedAt"]
+    },
+    "TrainService": {
+      "title": "TrainService",
+      "description": "Scheduled and live operational train service entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "trainNumber": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "lineId": { "type": "string", "maxLength": 128 },
+        "lineCode": { "type": "string", "maxLength": 32 },
+        "lineColor": { "type": "string", "maxLength": 24 },
+        "trainType": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "operator": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "origin": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "destination": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "viaStops": { "type": "array" },
+        "direction": { "type": "string", "enum": ["departure", "arrival", "through"] },
+        "scheduledPlatform": { "type": "string", "minLength": 1, "maxLength": 16 },
+        "actualPlatform": { "type": "string", "minLength": 1, "maxLength": 16 },
+        "scheduledDeparture": { "type": "string", "maxLength": 10 },
+        "scheduledArrival": { "type": "string", "maxLength": 10 },
+        "actualDeparture": { "type": "string", "maxLength": 10 },
+        "actualArrival": { "type": "string", "maxLength": 10 },
+        "delayMinutes": { "type": "integer" },
+        "status": {
+          "type": "string",
+          "enum": [
+            "Pünktlich",
+            "Wenige Minuten verspätet",
+            "Verspätet",
+            "Einfahrt",
+            "Am Gleis",
+            "Abfahrt",
+            "Abgefahren",
+            "Entfällt",
+            "Ersatzverkehr",
+            "Geändertes Gleis"
+          ]
+        },
+        "infoText": { "type": "string", "maxLength": 240 },
+        "coachSequence": { "type": "string", "maxLength": 200 },
+        "published": { "type": "boolean" },
+        "lastPublishedEventId": { "type": "string", "maxLength": 128 },
+        "publishedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": [
+        "id",
+        "trainNumber",
+        "trainType",
+        "operator",
+        "origin",
+        "destination",
+        "viaStops",
+        "direction",
+        "scheduledPlatform",
+        "actualPlatform",
+        "scheduledDeparture",
+        "scheduledArrival",
+        "actualDeparture",
+        "actualArrival",
+        "delayMinutes",
+        "status",
+        "published",
+        "updatedAt",
+        "updatedBy"
+      ]
+    },
+    "AnnouncementEvent": {
+      "title": "AnnouncementEvent",
+      "description": "Published station audio announcement event with unique eventId for deduplication.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "eventId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "trainId": { "type": "string", "maxLength": 128 },
+        "trainNumber": { "type": "string", "maxLength": 32 },
+        "type": { "type": "string", "enum": ["delay", "cancellation", "platform_change", "boarding", "manual", "replacement"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "messageText": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "playGong": { "type": "boolean" },
+        "priority": { "type": "string", "enum": ["normal", "high", "urgent"] },
+        "targetDisplayIds": { "type": "array" },
+        "volumeOverride": { "type": "integer" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 120 },
+        "publishedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "eventId", "type", "title", "messageText", "playGong", "priority", "targetDisplayIds", "createdBy", "publishedAt"]
+    },
+    "DisplayBoard": {
+      "title": "DisplayBoard",
+      "description": "Configuration profile for an individual station departure/arrival information board.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "mode": { "type": "string", "enum": ["both", "departure", "arrival"] },
+        "autoSwitchSeconds": { "type": "integer" },
+        "theme": { "type": "string", "enum": ["db-classic", "db-dark-slate", "split-flap-retro", "high-contrast"] },
+        "fontSize": { "type": "string", "enum": ["sm", "md", "lg", "xl"] },
+        "platformFilter": { "type": "string", "maxLength": 16 },
+        "maxRows": { "type": "integer" },
+        "audioEnabled": { "type": "boolean" },
+        "volume": { "type": "integer" },
+        "showClock": { "type": "boolean" },
+        "tickerText": { "type": "string", "maxLength": 300 },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "mode", "autoSwitchSeconds", "theme", "fontSize", "maxRows", "audioEnabled", "volume", "active", "updatedAt"]
+    },
+    "TicketSale": {
+      "title": "TicketSale",
+      "description": "Issued passenger railway ticket record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "ticketNumber": { "type": "string", "minLength": 3, "maxLength": 48 },
+        "origin": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "destination": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "travelDate": { "type": "string", "maxLength": 20 },
+        "departureTime": { "type": "string", "maxLength": 10 },
+        "arrivalTime": { "type": "string", "maxLength": 10 },
+        "trainNumber": { "type": "string", "maxLength": 32 },
+        "travelClass": { "type": "string", "enum": ["1. Klasse", "2. Klasse"] },
+        "adults": { "type": "integer" },
+        "children": { "type": "integer" },
+        "tripType": { "type": "string", "enum": ["Einfache Fahrt", "Hin- und Rückfahrt"] },
+        "priceCents": { "type": "integer" },
+        "currency": { "type": "string", "enum": ["EUR"] },
+        "trainBinding": { "type": "boolean" },
+        "coach": { "type": "string", "maxLength": 20 },
+        "seat": { "type": "string", "maxLength": 30 },
+        "ticketType": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "operatorName": { "type": "string", "maxLength": 100 },
+        "templateId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "cancelled", "refunded"] },
+        "reprintCount": { "type": "integer" },
+        "soldByUid": { "type": "string", "maxLength": 128 },
+        "soldByName": { "type": "string", "maxLength": 120 },
+        "terminalName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ticketNumber",
+        "origin",
+        "destination",
+        "travelDate",
+        "departureTime",
+        "travelClass",
+        "adults",
+        "children",
+        "tripType",
+        "priceCents",
+        "currency",
+        "trainBinding",
+        "ticketType",
+        "status",
+        "reprintCount",
+        "soldByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TicketTemplate": {
+      "title": "TicketTemplate",
+      "description": "Custom drag-and-drop visual layout template for railway tickets.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "paperFormat": { "type": "string", "enum": ["a4", "thermal-80mm", "thermal-58mm", "db-online-ticket", "custom"] },
+        "widthMm": { "type": "number" },
+        "heightMm": { "type": "number" },
+        "backgroundColor": { "type": "string", "maxLength": 24 },
+        "accentColor": { "type": "string", "maxLength": 24 },
+        "elements": { "type": "array" },
+        "isDefault": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "paperFormat", "widthMm", "heightMm", "backgroundColor", "accentColor", "elements", "isDefault", "createdBy", "updatedAt"]
+    },
+    "PrinterProfile": {
+      "title": "PrinterProfile",
+      "description": "Configured POS printer profile (OS/USB, Bluetooth, Thermal, PDF).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "connectionType": { "type": "string", "enum": ["windows-os", "usb-os", "bluetooth", "thermal-escpos", "pdf-export"] },
+        "paperFormat": { "type": "string", "enum": ["a4", "thermal-80mm", "thermal-58mm", "custom"] },
+        "dpi": { "type": "integer" },
+        "quality": { "type": "string", "enum": ["draft", "standard", "high"] },
+        "isDefault": { "type": "boolean" },
+        "bluetoothDeviceName": { "type": "string", "maxLength": 120 },
+        "lastTestedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "connectionType", "paperFormat", "dpi", "quality", "isDefault", "updatedBy", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable operational event log entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "category": { "type": "string", "enum": ["train", "delay", "line", "announcement", "ticket", "system", "user", "display"] },
+        "action": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "details": { "type": "string", "maxLength": 500 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "category", "action", "details", "actorUid", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/stationConfig/{configId}": {
+      "schema": { "$ref": "#/entities/StationConfig" },
+      "description": "Global station settings (main)."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Authenticated user account and RBAC role."
+    },
+    "/roleGrants/{grantId}": {
+      "schema": { "$ref": "#/entities/RoleGrant" },
+      "description": "Admin-managed role pre-authorizations keyed by sanitized email."
+    },
+    "/lines/{lineId}": {
+      "schema": { "$ref": "#/entities/RailwayLine" },
+      "description": "Railway lines and ordered intermediate stop routes."
+    },
+    "/trains/{trainId}": {
+      "schema": { "$ref": "#/entities/TrainService" },
+      "description": "Live train timetable services."
+    },
+    "/announcements/{announcementId}": {
+      "schema": { "$ref": "#/entities/AnnouncementEvent" },
+      "description": "Published station audio announcements."
+    },
+    "/displays/{displayId}": {
+      "schema": { "$ref": "#/entities/DisplayBoard" },
+      "description": "Station display board configurations."
+    },
+    "/tickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/TicketSale" },
+      "description": "Sold railway tickets."
+    },
+    "/ticketTemplates/{templateId}": {
+      "schema": { "$ref": "#/entities/TicketTemplate" },
+      "description": "Visual ticket layout templates."
+    },
+    "/printers/{printerId}": {
+      "schema": { "$ref": "#/entities/PrinterProfile" },
+      "description": "Configured printer devices and presets."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Operational event audit trail."
+    }
+  }
+}

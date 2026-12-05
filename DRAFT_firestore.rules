@@ -1,0 +1,490 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helper Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isBootstrapAdmin() {
+      return isSignedIn() && request.auth.token.email == 'weinmannlukas541@gmail.com';
+    }
+
+    function hasUserDoc() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() || (
+        isSignedIn() &&
+        hasUserDoc() &&
+        userDoc().active == true &&
+        userDoc().role == 'admin'
+      );
+    }
+
+    function isStaffOrAdmin() {
+      return isAdmin() || (
+        isSignedIn() &&
+        hasUserDoc() &&
+        userDoc().active == true &&
+        (userDoc().role == 'staff' || userDoc().role == 'admin')
+      );
+    }
+
+    function emailGrantKey() {
+      return request.auth.token.email.lower().replace('[^a-z0-9]', '_');
+    }
+
+    function hasMatchingRoleGrant(requestedRole) {
+      return exists(/databases/$(database)/documents/roleGrants/$(emailGrantKey())) &&
+        get(/databases/$(database)/documents/roleGrants/$(emailGrantKey())).data.email.lower() == request.auth.token.email.lower() &&
+        get(/databases/$(database)/documents/roleGrants/$(emailGrantKey())).data.role == requestedRole;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidStationConfig(data) {
+      return data.keys().hasAll([
+        'stationName', 'stationCode', 'platformCount', 'defaultLanguage',
+        'operators', 'trainTypes', 'announcementDefaults', 'updatedAt', 'updatedBy'
+      ]) &&
+      data.keys().hasOnly([
+        'stationName', 'stationCode', 'platformCount', 'defaultLanguage',
+        'operators', 'trainTypes', 'announcementDefaults', 'updatedAt', 'updatedBy'
+      ]) &&
+      data.stationName is string && data.stationName.size() >= 1 && data.stationName.size() <= 120 &&
+      data.stationCode is string && data.stationCode.size() >= 1 && data.stationCode.size() <= 16 &&
+      data.platformCount is int && data.platformCount >= 1 && data.platformCount <= 60 &&
+      data.defaultLanguage in ['de', 'en'] &&
+      data.operators is list && data.operators.size() <= 25 &&
+      data.trainTypes is list && data.trainTypes.size() <= 20 &&
+      data.announcementDefaults is map &&
+      data.announcementDefaults.keys().hasAll(['chimeEnabled', 'voicePitch', 'voiceRate', 'defaultVolume']) &&
+      data.announcementDefaults.keys().hasOnly(['chimeEnabled', 'voicePitch', 'voiceRate', 'defaultVolume']) &&
+      data.announcementDefaults.chimeEnabled is bool &&
+      data.announcementDefaults.voicePitch is number &&
+      data.announcementDefaults.voiceRate is number &&
+      data.announcementDefaults.defaultVolume is number &&
+      data.updatedAt is timestamp &&
+      data.updatedBy is string && data.updatedBy.size() <= 128;
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'active', 'terminalName', 'createdAt', 'updatedAt']) &&
+        data.uid is string && isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.role in ['admin', 'staff', 'display'] &&
+        data.active is bool &&
+        (!('terminalName' in data) || (data.terminalName is string && data.terminalName.size() <= 120)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRoleGrant(data) {
+      return data.keys().hasAll(['email', 'role', 'grantedBy', 'createdAt']) &&
+        data.keys().hasOnly(['email', 'role', 'displayName', 'terminalName', 'grantedBy', 'createdAt']) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        data.role in ['admin', 'staff', 'display'] &&
+        (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120)) &&
+        (!('terminalName' in data) || (data.terminalName is string && data.terminalName.size() <= 120)) &&
+        data.grantedBy is string && data.grantedBy.size() <= 128 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidLine(data) {
+      return data.keys().hasAll(['id', 'code', 'name', 'trainType', 'operator', 'color', 'textColor', 'stops', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'code', 'name', 'trainType', 'operator', 'color', 'textColor', 'stops', 'active', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.code is string && data.code.size() >= 1 && data.code.size() <= 32 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.trainType is string && data.trainType.size() >= 1 && data.trainType.size() <= 24 &&
+        data.operator is string && data.operator.size() >= 1 && data.operator.size() <= 100 &&
+        data.color is string && data.color.size() >= 3 && data.color.size() <= 24 &&
+        data.textColor is string && data.textColor.size() >= 3 && data.textColor.size() <= 24 &&
+        data.stops is list && data.stops.size() <= 50 &&
+        (data.stops.size() == 0 || data.stops[0] is map) &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTrain(data) {
+      return data.keys().hasAll([
+        'id', 'trainNumber', 'trainType', 'operator', 'origin', 'destination',
+        'viaStops', 'direction', 'scheduledPlatform', 'actualPlatform',
+        'scheduledDeparture', 'scheduledArrival', 'actualDeparture', 'actualArrival',
+        'delayMinutes', 'status', 'published', 'updatedAt', 'updatedBy'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'trainNumber', 'lineId', 'lineCode', 'lineColor', 'trainType', 'operator',
+        'origin', 'destination', 'viaStops', 'direction', 'scheduledPlatform', 'actualPlatform',
+        'scheduledDeparture', 'scheduledArrival', 'actualDeparture', 'actualArrival',
+        'delayMinutes', 'status', 'infoText', 'coachSequence', 'published',
+        'lastPublishedEventId', 'publishedAt', 'updatedAt', 'updatedBy'
+      ]) &&
+      isValidId(data.id) &&
+      data.trainNumber is string && data.trainNumber.size() >= 1 && data.trainNumber.size() <= 32 &&
+      (!('lineId' in data) || (data.lineId is string && data.lineId.size() <= 128)) &&
+      (!('lineCode' in data) || (data.lineCode is string && data.lineCode.size() <= 32)) &&
+      (!('lineColor' in data) || (data.lineColor is string && data.lineColor.size() <= 24)) &&
+      data.trainType is string && data.trainType.size() >= 1 && data.trainType.size() <= 24 &&
+      data.operator is string && data.operator.size() >= 1 && data.operator.size() <= 100 &&
+      data.origin is string && data.origin.size() >= 1 && data.origin.size() <= 120 &&
+      data.destination is string && data.destination.size() >= 1 && data.destination.size() <= 120 &&
+      data.viaStops is list && data.viaStops.size() <= 30 &&
+      (data.viaStops.size() == 0 || data.viaStops[0] is string) &&
+      data.direction in ['departure', 'arrival', 'through'] &&
+      data.scheduledPlatform is string && data.scheduledPlatform.size() >= 1 && data.scheduledPlatform.size() <= 16 &&
+      data.actualPlatform is string && data.actualPlatform.size() >= 1 && data.actualPlatform.size() <= 16 &&
+      data.scheduledDeparture is string && data.scheduledDeparture.size() <= 10 &&
+      data.scheduledArrival is string && data.scheduledArrival.size() <= 10 &&
+      data.actualDeparture is string && data.actualDeparture.size() <= 10 &&
+      data.actualArrival is string && data.actualArrival.size() <= 10 &&
+      data.delayMinutes is int && data.delayMinutes >= 0 && data.delayMinutes <= 600 &&
+      data.status in [
+        'Pünktlich', 'Wenige Minuten verspätet', 'Verspätet', 'Einfahrt',
+        'Am Gleis', 'Abfahrt', 'Abgefahren', 'Entfällt', 'Ersatzverkehr', 'Geändertes Gleis'
+      ] &&
+      (!('infoText' in data) || (data.infoText is string && data.infoText.size() <= 240)) &&
+      (!('coachSequence' in data) || (data.coachSequence is string && data.coachSequence.size() <= 200)) &&
+      data.published is bool &&
+      (!('lastPublishedEventId' in data) || (data.lastPublishedEventId is string && data.lastPublishedEventId.size() <= 128)) &&
+      (!('publishedAt' in data) || data.publishedAt is timestamp) &&
+      data.updatedAt is timestamp &&
+      data.updatedBy is string && data.updatedBy.size() <= 128;
+    }
+
+    function isValidAnnouncement(data) {
+      return data.keys().hasAll([
+        'id', 'eventId', 'type', 'title', 'messageText', 'playGong',
+        'priority', 'targetDisplayIds', 'createdBy', 'publishedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'eventId', 'trainId', 'trainNumber', 'type', 'title', 'messageText',
+        'playGong', 'priority', 'targetDisplayIds', 'volumeOverride',
+        'createdBy', 'createdByName', 'publishedAt'
+      ]) &&
+      isValidId(data.id) &&
+      isValidId(data.eventId) &&
+      (!('trainId' in data) || (data.trainId is string && data.trainId.size() <= 128)) &&
+      (!('trainNumber' in data) || (data.trainNumber is string && data.trainNumber.size() <= 32)) &&
+      data.type in ['delay', 'cancellation', 'platform_change', 'boarding', 'manual', 'replacement'] &&
+      data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+      data.messageText is string && data.messageText.size() >= 1 && data.messageText.size() <= 1000 &&
+      data.playGong is bool &&
+      data.priority in ['normal', 'high', 'urgent'] &&
+      data.targetDisplayIds is list && data.targetDisplayIds.size() >= 1 && data.targetDisplayIds.size() <= 20 &&
+      data.targetDisplayIds[0] is string &&
+      (!('volumeOverride' in data) || (data.volumeOverride is int && data.volumeOverride >= 0 && data.volumeOverride <= 100)) &&
+      data.createdBy is string && data.createdBy.size() <= 128 &&
+      (!('createdByName' in data) || (data.createdByName is string && data.createdByName.size() <= 120)) &&
+      data.publishedAt is timestamp;
+    }
+
+    function isValidDisplay(data) {
+      return data.keys().hasAll([
+        'id', 'name', 'mode', 'autoSwitchSeconds', 'theme', 'fontSize',
+        'maxRows', 'audioEnabled', 'volume', 'active', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'name', 'mode', 'autoSwitchSeconds', 'theme', 'fontSize',
+        'platformFilter', 'maxRows', 'audioEnabled', 'volume', 'showClock',
+        'tickerText', 'active', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+      data.mode in ['both', 'departure', 'arrival'] &&
+      data.autoSwitchSeconds is int && data.autoSwitchSeconds >= 5 && data.autoSwitchSeconds <= 180 &&
+      data.theme in ['db-classic', 'db-dark-slate', 'split-flap-retro', 'high-contrast'] &&
+      data.fontSize in ['sm', 'md', 'lg', 'xl'] &&
+      (!('platformFilter' in data) || (data.platformFilter is string && data.platformFilter.size() <= 16)) &&
+      data.maxRows is int && data.maxRows >= 4 && data.maxRows <= 24 &&
+      data.audioEnabled is bool &&
+      data.volume is int && data.volume >= 0 && data.volume <= 100 &&
+      (!('showClock' in data) || data.showClock is bool) &&
+      (!('tickerText' in data) || (data.tickerText is string && data.tickerText.size() <= 300)) &&
+      data.active is bool &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidTicket(data) {
+      return data.keys().hasAll([
+        'id', 'ticketNumber', 'origin', 'destination', 'travelDate', 'departureTime',
+        'travelClass', 'adults', 'children', 'tripType', 'priceCents', 'currency',
+        'trainBinding', 'ticketType', 'status', 'reprintCount', 'soldByUid', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'ticketNumber', 'origin', 'destination', 'travelDate', 'departureTime',
+        'arrivalTime', 'trainNumber', 'travelClass', 'adults', 'children', 'tripType',
+        'priceCents', 'currency', 'trainBinding', 'coach', 'seat', 'ticketType',
+        'notes', 'operatorName', 'templateId', 'status', 'reprintCount',
+        'soldByUid', 'soldByName', 'terminalName', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      data.ticketNumber is string && data.ticketNumber.size() >= 3 && data.ticketNumber.size() <= 48 &&
+      data.origin is string && data.origin.size() >= 1 && data.origin.size() <= 120 &&
+      data.destination is string && data.destination.size() >= 1 && data.destination.size() <= 120 &&
+      data.travelDate is string && data.travelDate.size() >= 4 && data.travelDate.size() <= 20 &&
+      data.departureTime is string && data.departureTime.size() <= 10 &&
+      (!('arrivalTime' in data) || (data.arrivalTime is string && data.arrivalTime.size() <= 10)) &&
+      (!('trainNumber' in data) || (data.trainNumber is string && data.trainNumber.size() <= 32)) &&
+      data.travelClass in ['1. Klasse', '2. Klasse'] &&
+      data.adults is int && data.adults >= 0 && data.adults <= 99 &&
+      data.children is int && data.children >= 0 && data.children <= 99 &&
+      data.tripType in ['Einfache Fahrt', 'Hin- und Rückfahrt'] &&
+      data.priceCents is int && data.priceCents >= 0 && data.priceCents <= 10000000 &&
+      data.currency == 'EUR' &&
+      data.trainBinding is bool &&
+      (!('coach' in data) || (data.coach is string && data.coach.size() <= 20)) &&
+      (!('seat' in data) || (data.seat is string && data.seat.size() <= 30)) &&
+      data.ticketType is string && data.ticketType.size() >= 1 && data.ticketType.size() <= 64 &&
+      (!('notes' in data) || (data.notes is string && data.notes.size() <= 300)) &&
+      (!('operatorName' in data) || (data.operatorName is string && data.operatorName.size() <= 100)) &&
+      (!('templateId' in data) || (data.templateId is string && data.templateId.size() <= 128)) &&
+      data.status in ['active', 'cancelled', 'refunded'] &&
+      data.reprintCount is int && data.reprintCount >= 0 && data.reprintCount <= 500 &&
+      data.soldByUid is string && data.soldByUid.size() <= 128 &&
+      (!('soldByName' in data) || (data.soldByName is string && data.soldByName.size() <= 120)) &&
+      (!('terminalName' in data) || (data.terminalName is string && data.terminalName.size() <= 120)) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidTicketTemplate(data) {
+      return data.keys().hasAll([
+        'id', 'name', 'paperFormat', 'widthMm', 'heightMm', 'backgroundColor',
+        'accentColor', 'elements', 'isDefault', 'createdBy', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'name', 'paperFormat', 'widthMm', 'heightMm', 'backgroundColor',
+        'accentColor', 'elements', 'isDefault', 'createdBy', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+      data.paperFormat in ['a4', 'thermal-80mm', 'thermal-58mm', 'db-online-ticket', 'custom'] &&
+      data.widthMm is number && data.widthMm >= 30 && data.widthMm <= 420 &&
+      data.heightMm is number && data.heightMm >= 30 && data.heightMm <= 594 &&
+      data.backgroundColor is string && data.backgroundColor.size() <= 24 &&
+      data.accentColor is string && data.accentColor.size() <= 24 &&
+      data.elements is list && data.elements.size() <= 30 &&
+      (data.elements.size() == 0 || data.elements[0] is map) &&
+      data.isDefault is bool &&
+      data.createdBy is string && data.createdBy.size() <= 128 &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidPrinter(data) {
+      return data.keys().hasAll([
+        'id', 'name', 'connectionType', 'paperFormat', 'dpi', 'quality',
+        'isDefault', 'updatedBy', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'name', 'connectionType', 'paperFormat', 'dpi', 'quality',
+        'isDefault', 'bluetoothDeviceName', 'lastTestedAt', 'updatedBy', 'updatedAt'
+      ]) &&
+      isValidId(data.id) &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+      data.connectionType in ['windows-os', 'usb-os', 'bluetooth', 'thermal-escpos', 'pdf-export'] &&
+      data.paperFormat in ['a4', 'thermal-80mm', 'thermal-58mm', 'custom'] &&
+      data.dpi is int && data.dpi >= 72 && data.dpi <= 1200 &&
+      data.quality in ['draft', 'standard', 'high'] &&
+      data.isDefault is bool &&
+      (!('bluetoothDeviceName' in data) || (data.bluetoothDeviceName is string && data.bluetoothDeviceName.size() <= 120)) &&
+      (!('lastTestedAt' in data) || (data.lastTestedAt is string && data.lastTestedAt.size() <= 64)) &&
+      data.updatedBy is string && data.updatedBy.size() <= 128 &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'category', 'action', 'details', 'actorUid', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'category', 'action', 'details', 'actorUid', 'actorName', 'createdAt']) &&
+        isValidId(data.id) &&
+        data.category in ['train', 'delay', 'line', 'announcement', 'ticket', 'system', 'user', 'display'] &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 120 &&
+        data.details is string && data.details.size() <= 500 &&
+        data.actorUid is string && data.actorUid.size() <= 128 &&
+        (!('actorName' in data) || (data.actorName is string && data.actorName.size() <= 120)) &&
+        data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // 0. Connection Test Healthcheck (no PII, empty check)
+    match /test/{docId} {
+      allow get: if isValidId(docId) && resource == null;
+    }
+
+    // 1. Station Config (Public non-PII display configuration; Admin write)
+    match /stationConfig/{configId} {
+      allow get: if isValidId(configId) && (resource == null || existing().platformCount > 0);
+      allow list: if isAdmin();
+      allow create, update: if isValidId(configId) && isAdmin() && isValidStationConfig(incoming()) && incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // 2. Users (Strict PII Isolation)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isSignedIn() && isOwner(userId) && isValidUser(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (incoming().role == 'display' && incoming().active == true) ||
+          isBootstrapAdmin() ||
+          hasMatchingRoleGrant(incoming().role)
+        );
+      allow update: if isValidId(userId) && isSignedIn() && isValidUser(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().active == existing().active &&
+            incoming().email == existing().email &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'terminalName', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // 3. Role Grants (Admin managed pre-authorizations; grantee can read their own grant)
+    match /roleGrants/{grantId} {
+      allow get: if isValidId(grantId) && (isAdmin() || (isSignedIn() && grantId == emailGrantKey()));
+      allow list: if isAdmin();
+      allow create, update: if isValidId(grantId) && isAdmin() && isValidRoleGrant(incoming()) &&
+        incoming().grantedBy == request.auth.uid && incoming().createdAt == request.time;
+      allow delete: if isValidId(grantId) && isAdmin();
+    }
+
+    // 4. Railway Lines (Public active routes; Admin write)
+    match /lines/{lineId} {
+      allow get: if isValidId(lineId) && (resource == null || existing().active == true || isStaffOrAdmin());
+      allow list: if existing().active == true || isStaffOrAdmin();
+      allow create: if isValidId(lineId) && isAdmin() && isValidLine(incoming()) &&
+        incoming().id == lineId && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(lineId) && isAdmin() && isValidLine(incoming()) &&
+        incoming().id == existing().id && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isValidId(lineId) && isAdmin();
+    }
+
+    // 5. Trains (Public published timetable; Admin write)
+    match /trains/{trainId} {
+      allow get: if isValidId(trainId) && (resource == null || existing().published == true || isStaffOrAdmin());
+      allow list: if existing().published == true || isStaffOrAdmin();
+      allow create: if isValidId(trainId) && isAdmin() && isValidTrain(incoming()) &&
+        incoming().id == trainId && incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time;
+      allow update: if isValidId(trainId) && isAdmin() && isValidTrain(incoming()) &&
+        incoming().id == existing().id && incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time;
+      allow delete: if isValidId(trainId) && isAdmin();
+    }
+
+    // 6. Announcements (Public station broadcast feed; Admin publish)
+    match /announcements/{announcementId} {
+      allow get: if isValidId(announcementId) && (resource == null || existing().playGong is bool || isStaffOrAdmin());
+      allow list: if existing().playGong is bool || isStaffOrAdmin();
+      allow create: if isValidId(announcementId) && isAdmin() && isValidAnnouncement(incoming()) &&
+        incoming().id == announcementId && incoming().createdBy == request.auth.uid && incoming().publishedAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(announcementId) && isAdmin();
+    }
+
+    // 7. Display Boards (Public active board profiles; Admin write)
+    match /displays/{displayId} {
+      allow get: if isValidId(displayId) && (resource == null || existing().active == true || isStaffOrAdmin());
+      allow list: if existing().active == true || isStaffOrAdmin();
+      allow create, update: if isValidId(displayId) && isAdmin() && isValidDisplay(incoming()) &&
+        incoming().id == displayId && incoming().updatedAt == request.time;
+      allow delete: if isValidId(displayId) && isAdmin();
+    }
+
+    // 8. Tickets (Staff & Admin only; immutable price & creator)
+    match /tickets/{ticketId} {
+      allow get: if isValidId(ticketId) && (isAdmin() || (isStaffOrAdmin() && existing().soldByUid == request.auth.uid));
+      allow list: if isAdmin() || (isStaffOrAdmin() && existing().soldByUid == request.auth.uid);
+      allow create: if isValidId(ticketId) && isStaffOrAdmin() && isValidTicket(incoming()) &&
+        incoming().id == ticketId &&
+        incoming().soldByUid == request.auth.uid &&
+        incoming().status == 'active' &&
+        incoming().reprintCount == 0 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(ticketId) && isStaffOrAdmin() && isValidTicket(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().soldByUid == existing().soldByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().soldByUid == request.auth.uid &&
+            existing().status == 'active' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reprintCount', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(ticketId) && isAdmin();
+    }
+
+    // 9. Ticket Templates (Staff & Admin)
+    match /ticketTemplates/{templateId} {
+      allow get: if isValidId(templateId) && isStaffOrAdmin();
+      allow list: if isStaffOrAdmin();
+      allow create: if isValidId(templateId) && isStaffOrAdmin() && isValidTicketTemplate(incoming()) &&
+        incoming().id == templateId && incoming().createdBy == request.auth.uid && incoming().updatedAt == request.time;
+      allow update: if isValidId(templateId) && isStaffOrAdmin() && isValidTicketTemplate(incoming()) &&
+        incoming().id == existing().id && incoming().updatedAt == request.time &&
+        (isAdmin() || existing().createdBy == request.auth.uid || existing().isDefault == false);
+      allow delete: if isValidId(templateId) && (isAdmin() || (isStaffOrAdmin() && existing().createdBy == request.auth.uid));
+    }
+
+    // 10. Printers (Staff & Admin)
+    match /printers/{printerId} {
+      allow get: if isValidId(printerId) && isStaffOrAdmin();
+      allow list: if isStaffOrAdmin();
+      allow create, update: if isValidId(printerId) && isStaffOrAdmin() && isValidPrinter(incoming()) &&
+        incoming().id == printerId && incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time;
+      allow delete: if isValidId(printerId) && isStaffOrAdmin();
+    }
+
+    // 11. Audit Logs (Append-only by Staff/Admin; readable by Admin)
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId) && isStaffOrAdmin() && isValidAuditLog(incoming()) &&
+        incoming().id == logId && incoming().actorUid == request.auth.uid && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

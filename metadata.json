@@ -1,0 +1,8 @@
+{
+  "name": "Station OS — Digitales Bahnhofssystem",
+  "description": "Realistisches digitales Bahnhofssystem mit Leitstellen-Verwaltung, Echtzeit-Bahnhofsinformationstafeln mit Sprachansagen und Mitarbeiter-Fahrkartenverkauf mit visuellem Ticketdesigner.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
