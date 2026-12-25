@@ -60,9 +60,9 @@ const SAMPLE_PREVIEW_TICKET: TicketSale = {
 };
 
 export function TicketDesigner() {
-  const { authUser, ticketTemplates, saveTicketTemplate, deleteTicketTemplate } = useStation();
+  const { ticketTemplates, saveTicketTemplate, deleteTicketTemplate } = useStation();
 
-  const fallbackTpl = buildDefaultTicketTemplates(authUser?.uid || 'system')[0];
+  const fallbackTpl = buildDefaultTicketTemplates('local')[0];
   const [activeTpl, setActiveTpl] = useState<Omit<TicketTemplate, 'updatedAt'>>(
     () => ticketTemplates[0] || fallbackTpl
   );
@@ -173,7 +173,7 @@ export function TicketDesigner() {
             id: `tpl_${Date.now()}`,
             name: `${activeTpl.name} (Kopie)`,
             isDefault: false,
-            createdBy: authUser?.uid || activeTpl.createdBy,
+            createdBy: activeTpl.createdBy || 'local',
           }
         : activeTpl;
       await saveTicketTemplate(payload);

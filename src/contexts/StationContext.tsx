@@ -1,14 +1,20 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import type { User as SupabaseUser } from '@supabase/supabase-js';
-import { isSchemaMissingError, supabase } from '../lib/supabase';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
+  DEFAULT_STATION_CONFIG,
   addMinutesToTime,
   buildDefaultPrinters,
   buildDefaultTicketTemplates,
   buildSampleDisplays,
   buildSampleLines,
   buildSampleTrains,
-  DEFAULT_STATION_CONFIG,
   generateAnnouncementText,
 } from '../lib/seedData';
 import type {
@@ -27,249 +33,343 @@ import type {
   UserRole,
 } from '../types/station';
 
-const BOOTSTRAP_ADMIN_EMAIL = 'weinmannlukas541@gmail.com';
-
 export interface AuthUserInfo {
   uid: string;
   email: string;
   displayName: string;
 }
 
-function sanitizeEmailKey(email: string): string {
-  return email.toLowerCase().replace(/[^a-z0-9]/g, '_');
+export type NetworkSyncStatus = 'connected' | 'reconnecting' | 'local-only';
+
+interface LocalSnapshot {
+  revision: number;
+  stationConfig: StationConfig;
+  trains: TrainService[];
+  lines: RailwayLine[];
+  announcements: AnnouncementEvent[];
+  displays: DisplayBoard[];
+  tickets: TicketSale[];
+  ticketTemplates: TicketTemplate[];
+  printers: PrinterProfile[];
+  auditLogs: AuditLog[];
+  updatedAt?: string;
 }
 
-function makeId(prefix: string): string {
-  const rnd = Math.random().toString(36).slice(2, 8);
-  return `${prefix}_${Date.now()}_${rnd}`;
+const STORAGE_KEY = 'station_os_local_state_v2';
+const DEVICE_LABEL_KEY = 'station_os_device_label';
+const BROADCAST_CHANNEL_NAME = 'station-os-lan-bus';
+
+function makeLocalId(prefix: string): string {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
-// ---------------- Row Mappers (PostgreSQL snake_case <-> TypeScript camelCase) ----------------
-function mapStationConfig(row: Record<string, unknown>): StationConfig {
-  const annDef = (row.announcement_defaults as StationConfig['announcementDefaults']) || {};
+function createDefaultSnapshot(): LocalSnapshot {
+  const now = new Date().toISOString();
   return {
-    stationName: String(row.station_name || DEFAULT_STATION_CONFIG.stationName),
-    stationCode: String(row.station_code || DEFAULT_STATION_CONFIG.stationCode),
-    platformCount: Number(row.platform_count || DEFAULT_STATION_CONFIG.platformCount),
-    defaultLanguage: (row.default_language === 'en' ? 'en' : 'de'),
-    operators: Array.isArray(row.operators) ? (row.operators as StationConfig['operators']) : DEFAULT_STATION_CONFIG.operators,
-    trainTypes: Array.isArray(row.train_types) ? (row.train_types as StationConfig['trainTypes']) : DEFAULT_STATION_CONFIG.trainTypes,
-    announcementDefaults: {
-      ...DEFAULT_STATION_CONFIG.announcementDefaults,
-      ...annDef,
-    },
-    updatedAt: row.updated_at,
-    updatedBy: row.updated_by ? String(row.updated_by) : undefined,
+    revision: 1,
+    stationConfig: { ...DEFAULT_STATION_CONFIG, updatedAt: now, updatedBy: 'local' },
+    trains: buildSampleTrains('local').map((t) => ({ ...t, updatedAt: now })),
+    lines: buildSampleLines().map((l) => ({ ...l, createdAt: now, updatedAt: now })),
+    announcements: [],
+    displays: buildSampleDisplays().map((d) => ({ ...d, updatedAt: now })),
+    tickets: [],
+    ticketTemplates: buildDefaultTicketTemplates('local').map((t) => ({ ...t, updatedAt: now })),
+    printers: buildDefaultPrinters('local').map((p) => ({ ...p, updatedAt: now })),
+    auditLogs: [],
+    updatedAt: now,
   };
 }
 
-function mapUserAccount(row: Record<string, unknown>): UserAccount {
-  return {
-    uid: String(row.uid),
-    email: String(row.email || ''),
-    displayName: String(row.display_name || ''),
-    role: (row.role as UserRole) || 'display',
-    active: row.active !== false,
-    terminalName: row.terminal_name ? String(row.terminal_name) : '',
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
+function loadCachedSnapshot(): LocalSnapshot {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<LocalSnapshot>;
+      if (parsed && parsed.stationConfig && Array.isArray(parsed.trains)) {
+        return {
+          revision: typeof parsed.revision === 'number' ? parsed.revision : 1,
+          stationConfig: {
+            ...DEFAULT_STATION_CONFIG,
+            ...parsed.stationConfig,
+            announcementDefaults: {
+              ...DEFAULT_STATION_CONFIG.announcementDefaults,
+              ...(parsed.stationConfig.announcementDefaults || {}),
+            },
+          },
+          trains: parsed.trains,
+          lines: Array.isArray(parsed.lines) ? parsed.lines : [],
+          announcements: Array.isArray(parsed.announcements) ? parsed.announcements : [],
+          displays:
+            Array.isArray(parsed.displays) && parsed.displays.length > 0
+              ? parsed.displays
+              : buildSampleDisplays(),
+          tickets: Array.isArray(parsed.tickets) ? parsed.tickets : [],
+          ticketTemplates:
+            Array.isArray(parsed.ticketTemplates) && parsed.ticketTemplates.length > 0
+              ? parsed.ticketTemplates
+              : buildDefaultTicketTemplates('local'),
+          printers:
+            Array.isArray(parsed.printers) && parsed.printers.length > 0
+              ? parsed.printers
+              : buildDefaultPrinters('local'),
+          auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+          updatedAt: parsed.updatedAt,
+        };
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return createDefaultSnapshot();
 }
 
-function mapRoleGrant(row: Record<string, unknown>): RoleGrant {
-  return {
-    id: String(row.id),
-    email: String(row.email || ''),
-    role: (row.role as UserRole) || 'staff',
-    displayName: row.display_name ? String(row.display_name) : undefined,
-    terminalName: row.terminal_name ? String(row.terminal_name) : undefined,
-    grantedBy: String(row.granted_by || ''),
-    createdAt: row.created_at,
-  };
+function persistCachedSnapshot(snap: LocalSnapshot) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(snap));
+  } catch {
+    // Ignore quota errors (e.g. very large uploaded images)
+  }
 }
 
-function mapRailwayLine(row: Record<string, unknown>): RailwayLine {
-  return {
-    id: String(row.id),
-    code: String(row.code || ''),
-    name: String(row.name || ''),
-    trainType: String(row.train_type || 'RE'),
-    operator: String(row.operator || 'DB Regio'),
-    color: String(row.color || '#0284C7'),
-    textColor: String(row.text_color || '#FFFFFF'),
-    stops: Array.isArray(row.stops) ? (row.stops as RailwayLine['stops']) : [],
-    active: row.active !== false,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
+function applyEventToSnapshot(
+  prev: LocalSnapshot,
+  type: string,
+  payload: Record<string, unknown>,
+  revision?: number
+): LocalSnapshot {
+  const nextRev = typeof revision === 'number' ? revision : prev.revision + 1;
 
-function mapTrain(row: Record<string, unknown>): TrainService {
-  return {
-    id: String(row.id),
-    trainNumber: String(row.train_number || ''),
-    lineId: row.line_id ? String(row.line_id) : undefined,
-    lineCode: row.line_code ? String(row.line_code) : undefined,
-    lineColor: row.line_color ? String(row.line_color) : undefined,
-    trainType: String(row.train_type || 'RE'),
-    operator: String(row.operator || ''),
-    origin: String(row.origin || ''),
-    destination: String(row.destination || ''),
-    viaStops: Array.isArray(row.via_stops) ? (row.via_stops as string[]) : [],
-    direction: (row.direction as TrainService['direction']) || 'departure',
-    scheduledPlatform: String(row.scheduled_platform || '1'),
-    actualPlatform: String(row.actual_platform || '1'),
-    scheduledDeparture: String(row.scheduled_departure || ''),
-    scheduledArrival: String(row.scheduled_arrival || ''),
-    actualDeparture: String(row.actual_departure || ''),
-    actualArrival: String(row.actual_arrival || ''),
-    delayMinutes: Number(row.delay_minutes || 0),
-    status: (row.status as TrainService['status']) || 'Pünktlich',
-    infoText: row.info_text ? String(row.info_text) : undefined,
-    coachSequence: row.coach_sequence ? String(row.coach_sequence) : undefined,
-    published: row.published !== false,
-    lastPublishedEventId: row.last_published_event_id ? String(row.last_published_event_id) : undefined,
-    publishedAt: row.published_at,
-    updatedAt: row.updated_at,
-    updatedBy: row.updated_by ? String(row.updated_by) : undefined,
-  };
-}
+  switch (type) {
+    case 'sync:init': {
+      const incoming = payload.state as LocalSnapshot | undefined;
+      if (!incoming || !incoming.stationConfig) return prev;
+      return {
+        ...incoming,
+        revision: typeof incoming.revision === 'number' ? incoming.revision : nextRev,
+        stationConfig: {
+          ...DEFAULT_STATION_CONFIG,
+          ...incoming.stationConfig,
+          announcementDefaults: {
+            ...DEFAULT_STATION_CONFIG.announcementDefaults,
+            ...(incoming.stationConfig.announcementDefaults || {}),
+          },
+        },
+        trains: Array.isArray(incoming.trains) ? incoming.trains : [],
+        lines: Array.isArray(incoming.lines) ? incoming.lines : [],
+        announcements: Array.isArray(incoming.announcements) ? incoming.announcements : [],
+        displays:
+          Array.isArray(incoming.displays) && incoming.displays.length > 0
+            ? incoming.displays
+            : buildSampleDisplays(),
+        tickets: Array.isArray(incoming.tickets) ? incoming.tickets : [],
+        ticketTemplates:
+          Array.isArray(incoming.ticketTemplates) && incoming.ticketTemplates.length > 0
+            ? incoming.ticketTemplates
+            : buildDefaultTicketTemplates('local'),
+        printers:
+          Array.isArray(incoming.printers) && incoming.printers.length > 0
+            ? incoming.printers
+            : buildDefaultPrinters('local'),
+        auditLogs: Array.isArray(incoming.auditLogs) ? incoming.auditLogs : [],
+      };
+    }
 
-function mapAnnouncement(row: Record<string, unknown>): AnnouncementEvent {
-  return {
-    id: String(row.id),
-    eventId: String(row.event_id),
-    trainId: row.train_id ? String(row.train_id) : undefined,
-    trainNumber: row.train_number ? String(row.train_number) : undefined,
-    type: (row.type as AnnouncementType) || 'manual',
-    title: String(row.title || ''),
-    messageText: String(row.message_text || ''),
-    playGong: row.play_gong !== false,
-    priority: (row.priority as AnnouncementEvent['priority']) || 'normal',
-    targetDisplayIds: Array.isArray(row.target_display_ids)
-      ? (row.target_display_ids as string[])
-      : ['ALL'],
-    volumeOverride: typeof row.volume_override === 'number' ? row.volume_override : undefined,
-    createdBy: String(row.created_by || ''),
-    createdByName: row.created_by_name ? String(row.created_by_name) : undefined,
-    publishedAt: row.published_at,
-  };
-}
+    case 'config:save': {
+      const cfg = payload.config as StationConfig | undefined;
+      if (!cfg) return prev;
+      return { ...prev, revision: nextRev, stationConfig: cfg };
+    }
 
-function mapDisplayBoard(row: Record<string, unknown>): DisplayBoard {
-  return {
-    id: String(row.id),
-    name: String(row.name || ''),
-    mode: (row.mode as DisplayBoard['mode']) || 'both',
-    autoSwitchSeconds: Number(row.auto_switch_seconds || 18),
-    theme: (row.theme as DisplayBoard['theme']) || 'db-classic',
-    fontSize: (row.font_size as DisplayBoard['fontSize']) || 'md',
-    platformFilter: row.platform_filter ? String(row.platform_filter) : '',
-    maxRows: Number(row.max_rows || 10),
-    audioEnabled: row.audio_enabled !== false,
-    volume: Number(row.volume ?? 88),
-    showClock: row.show_clock !== false,
-    tickerText: row.ticker_text ? String(row.ticker_text) : '',
-    active: row.active !== false,
-    updatedAt: row.updated_at,
-  };
-}
+    case 'train:upsert': {
+      const train = payload.train as TrainService | undefined;
+      if (!train?.id) return prev;
+      const list = [...prev.trains];
+      const idx = list.findIndex((t) => t.id === train.id);
+      if (idx >= 0) list[idx] = train;
+      else list.push(train);
+      list.sort((a, b) => a.scheduledDeparture.localeCompare(b.scheduledDeparture));
+      return { ...prev, revision: nextRev, trains: list };
+    }
 
-function mapTicketTemplate(row: Record<string, unknown>): TicketTemplate {
-  return {
-    id: String(row.id),
-    name: String(row.name || ''),
-    paperFormat: (row.paper_format as TicketTemplate['paperFormat']) || 'a4',
-    widthMm: Number(row.width_mm || 210),
-    heightMm: Number(row.height_mm || 148),
-    backgroundColor: String(row.background_color || '#FFFFFF'),
-    accentColor: String(row.accent_color || '#EC0016'),
-    elements: Array.isArray(row.elements) ? (row.elements as TicketTemplate['elements']) : [],
-    isDefault: Boolean(row.is_default),
-    createdBy: String(row.created_by || ''),
-    updatedAt: row.updated_at,
-  };
-}
+    case 'train:delete': {
+      const trainId = typeof payload.trainId === 'string' ? payload.trainId : '';
+      return {
+        ...prev,
+        revision: nextRev,
+        trains: prev.trains.filter((t) => t.id !== trainId),
+      };
+    }
 
-function mapTicketSale(row: Record<string, unknown>): TicketSale {
-  return {
-    id: String(row.id),
-    ticketNumber: String(row.ticket_number || ''),
-    origin: String(row.origin || ''),
-    destination: String(row.destination || ''),
-    travelDate: String(row.travel_date || ''),
-    departureTime: String(row.departure_time || ''),
-    arrivalTime: row.arrival_time ? String(row.arrival_time) : undefined,
-    trainNumber: row.train_number ? String(row.train_number) : undefined,
-    travelClass: (row.travel_class as TicketSale['travelClass']) || '2. Klasse',
-    adults: Number(row.adults ?? 1),
-    children: Number(row.children ?? 0),
-    tripType: (row.trip_type as TicketSale['tripType']) || 'Einfache Fahrt',
-    priceCents: Number(row.price_cents ?? 0),
-    currency: 'EUR',
-    trainBinding: Boolean(row.train_binding),
-    coach: row.coach ? String(row.coach) : undefined,
-    seat: row.seat ? String(row.seat) : undefined,
-    ticketType: String(row.ticket_type || 'Sparpreis'),
-    notes: row.notes ? String(row.notes) : undefined,
-    operatorName: row.operator_name ? String(row.operator_name) : undefined,
-    templateId: row.template_id ? String(row.template_id) : undefined,
-    status: (row.status as TicketSale['status']) || 'active',
-    reprintCount: Number(row.reprint_count ?? 0),
-    soldByUid: String(row.sold_by_uid || ''),
-    soldByName: row.sold_by_name ? String(row.sold_by_name) : undefined,
-    terminalName: row.terminal_name ? String(row.terminal_name) : undefined,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
+    case 'line:upsert': {
+      const line = payload.line as RailwayLine | undefined;
+      if (!line?.id) return prev;
+      const list = [...prev.lines];
+      const idx = list.findIndex((l) => l.id === line.id);
+      if (idx >= 0) list[idx] = line;
+      else list.push(line);
+      list.sort((a, b) => a.code.localeCompare(b.code));
+      return { ...prev, revision: nextRev, lines: list };
+    }
 
-function mapPrinterProfile(row: Record<string, unknown>): PrinterProfile {
-  return {
-    id: String(row.id),
-    name: String(row.name || ''),
-    connectionType: 'bluetooth',
-    paperFormat: (row.paper_format as PrinterProfile['paperFormat']) || 'thermal-80mm',
-    dpi: Number(row.dpi || 203),
-    quality: (row.quality as PrinterProfile['quality']) || 'standard',
-    isDefault: Boolean(row.is_default),
-    bluetoothDeviceName: row.bluetooth_device_name ? String(row.bluetooth_device_name) : undefined,
-    lastTestedAt: row.last_tested_at ? String(row.last_tested_at) : undefined,
-    updatedBy: String(row.updated_by || ''),
-    updatedAt: row.updated_at,
-  };
-}
+    case 'line:delete': {
+      const lineId = typeof payload.lineId === 'string' ? payload.lineId : '';
+      return {
+        ...prev,
+        revision: nextRev,
+        lines: prev.lines.filter((l) => l.id !== lineId),
+      };
+    }
 
-function mapAuditLog(row: Record<string, unknown>): AuditLog {
-  return {
-    id: String(row.id),
-    category: (row.category as AuditLog['category']) || 'system',
-    action: String(row.action || ''),
-    details: String(row.details || ''),
-    actorUid: String(row.actor_uid || ''),
-    actorName: row.actor_name ? String(row.actor_name) : undefined,
-    createdAt: row.created_at,
-  };
+    case 'announcement:create': {
+      const ann = payload.announcement as AnnouncementEvent | undefined;
+      if (!ann?.id) return prev;
+      if (prev.announcements.some((a) => a.id === ann.id || (ann.eventId && a.eventId === ann.eventId))) {
+        return prev;
+      }
+      return {
+        ...prev,
+        revision: nextRev,
+        announcements: [ann, ...prev.announcements].slice(0, 80),
+      };
+    }
+
+    case 'announcement:delete': {
+      const id = typeof payload.id === 'string' ? payload.id : '';
+      return {
+        ...prev,
+        revision: nextRev,
+        announcements: prev.announcements.filter((a) => a.id !== id),
+      };
+    }
+
+    case 'display:upsert': {
+      const display = payload.display as DisplayBoard | undefined;
+      if (!display?.id) return prev;
+      const list = [...prev.displays];
+      const idx = list.findIndex((d) => d.id === display.id);
+      if (idx >= 0) list[idx] = display;
+      else list.push(display);
+      return { ...prev, revision: nextRev, displays: list };
+    }
+
+    case 'display:delete': {
+      const displayId = typeof payload.displayId === 'string' ? payload.displayId : '';
+      return {
+        ...prev,
+        revision: nextRev,
+        displays: prev.displays.filter((d) => d.id !== displayId),
+      };
+    }
+
+    case 'ticket:create': {
+      const ticket = payload.ticket as TicketSale | undefined;
+      if (!ticket?.id) return prev;
+      if (prev.tickets.some((t) => t.id === ticket.id)) return prev;
+      return {
+        ...prev,
+        revision: nextRev,
+        tickets: [ticket, ...prev.tickets].slice(0, 500),
+      };
+    }
+
+    case 'ticket:reprint': {
+      const ticket = payload.ticket as TicketSale | undefined;
+      const ticketId = typeof payload.ticketId === 'string' ? payload.ticketId : ticket?.id;
+      if (!ticketId) return prev;
+      return {
+        ...prev,
+        revision: nextRev,
+        tickets: prev.tickets.map((t) =>
+          t.id === ticketId
+            ? ticket || { ...t, reprintCount: (t.reprintCount || 0) + 1 }
+            : t
+        ),
+      };
+    }
+
+    case 'ticket:cancel': {
+      const ticket = payload.ticket as TicketSale | undefined;
+      const ticketId = typeof payload.ticketId === 'string' ? payload.ticketId : ticket?.id;
+      const status = payload.status === 'refunded' ? 'refunded' : 'cancelled';
+      if (!ticketId) return prev;
+      return {
+        ...prev,
+        revision: nextRev,
+        tickets: prev.tickets.map((t) =>
+          t.id === ticketId ? ticket || { ...t, status } : t
+        ),
+      };
+    }
+
+    case 'template:upsert': {
+      const template = payload.template as TicketTemplate | undefined;
+      if (!template?.id) return prev;
+      const list = [...prev.ticketTemplates];
+      const idx = list.findIndex((t) => t.id === template.id);
+      if (idx >= 0) list[idx] = template;
+      else list.push(template);
+      return { ...prev, revision: nextRev, ticketTemplates: list };
+    }
+
+    case 'template:delete': {
+      const templateId = typeof payload.templateId === 'string' ? payload.templateId : '';
+      return {
+        ...prev,
+        revision: nextRev,
+        ticketTemplates: prev.ticketTemplates.filter((t) => t.id !== templateId),
+      };
+    }
+
+    case 'printer:upsert': {
+      const printer = payload.printer as PrinterProfile | undefined;
+      if (!printer?.id) return prev;
+      const list = [...prev.printers];
+      const idx = list.findIndex((p) => p.id === printer.id);
+      if (idx >= 0) list[idx] = printer;
+      else list.push(printer);
+      return { ...prev, revision: nextRev, printers: list };
+    }
+
+    case 'printer:delete': {
+      const printerId = typeof payload.printerId === 'string' ? payload.printerId : '';
+      return {
+        ...prev,
+        revision: nextRev,
+        printers: prev.printers.filter((p) => p.id !== printerId),
+      };
+    }
+
+    case 'log:append': {
+      const log = payload.log as AuditLog | undefined;
+      if (!log?.id) return prev;
+      if (prev.auditLogs.some((l) => l.id === log.id)) return prev;
+      return {
+        ...prev,
+        revision: nextRev,
+        auditLogs: [log, ...prev.auditLogs].slice(0, 200),
+      };
+    }
+
+    default:
+      return prev;
+  }
 }
 
 interface StationContextValue {
+  // Always ready & unlocked (zero login)
   authReady: boolean;
-  authUser: AuthUserInfo | null;
-  currentUser: UserAccount | null;
+  authUser: AuthUserInfo;
+  currentUser: UserAccount;
   userRole: UserRole;
   isAdmin: boolean;
   isStaffOrAdmin: boolean;
-  authError: string | null;
-  supabaseSchemaMissing: boolean;
-  supabaseError: string | null;
-  retrySupabaseConnection: () => Promise<void>;
-  signInWithEmail: (email: string, password: string) => Promise<void>;
-  signUpWithEmail: (
-    email: string,
-    password: string,
-    displayName: string
-  ) => Promise<{ needsConfirmation: boolean }>;
-  logout: () => Promise<void>;
+
+  // Local network sync status
+  connectionStatus: NetworkSyncStatus;
+  connectedDevices: number;
+  networkUrls: string[];
+  deviceLabel: string;
+  setDeviceLabel: (label: string) => void;
 
   stationConfig: StationConfig;
   trains: TrainService[];
@@ -358,467 +458,272 @@ const StationContext = createContext<StationContextValue | null>(null);
 export function useStation(): StationContextValue {
   const ctx = useContext(StationContext);
   if (!ctx) {
-    throw new Error('useStation muss innerhalb von StationProvider verwendet werden.');
+    throw new Error('useStation must be used within StationProvider');
   }
   return ctx;
 }
 
 export function StationProvider({ children }: { children: React.ReactNode }) {
-  const [authReady, setAuthReady] = useState(false);
-  const [sbUser, setSbUser] = useState<SupabaseUser | null>(null);
-  const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [supabaseSchemaMissing, setSupabaseSchemaMissing] = useState(false);
-  const [supabaseError, setSupabaseError] = useState<string | null>(null);
-  const [reloadTick, setReloadTick] = useState(0);
+  const clientIdRef = useRef<string>(makeLocalId('client'));
+  const wsRef = useRef<WebSocket | null>(null);
+  const bcRef = useRef<BroadcastChannel | null>(null);
+  const pendingQueueRef = useRef<Array<{ type: string; payload: Record<string, unknown> }>>([]);
 
-  const [stationConfig, setStationConfig] = useState<StationConfig>(DEFAULT_STATION_CONFIG);
-  const [trains, setTrains] = useState<TrainService[]>([]);
-  const [lines, setLines] = useState<RailwayLine[]>([]);
-  const [announcements, setAnnouncements] = useState<AnnouncementEvent[]>([]);
-  const [displays, setDisplays] = useState<DisplayBoard[]>([]);
-  const [tickets, setTickets] = useState<TicketSale[]>([]);
-  const [ticketTemplates, setTicketTemplates] = useState<TicketTemplate[]>([]);
-  const [printers, setPrinters] = useState<PrinterProfile[]>([]);
-  const [users, setUsers] = useState<UserAccount[]>([]);
-  const [roleGrants, setRoleGrants] = useState<RoleGrant[]>([]);
-  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
-  const [dataLoading, setDataLoading] = useState(true);
-
-  const authUser: AuthUserInfo | null = useMemo(() => {
-    if (!sbUser) return null;
-    const metaName =
-      typeof sbUser.user_metadata?.display_name === 'string'
-        ? sbUser.user_metadata.display_name
-        : '';
-    return {
-      uid: sbUser.id,
-      email: sbUser.email || '',
-      displayName: currentUser?.displayName || metaName || sbUser.email?.split('@')[0] || 'Benutzer',
-    };
-  }, [sbUser, currentUser]);
-
-  const userRole: UserRole = useMemo(() => {
-    if (!sbUser) return 'display';
-    if (sbUser.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL) {
-      return 'admin';
-    }
-    if (currentUser && currentUser.active) {
-      return currentUser.role;
-    }
-    return 'display';
-  }, [sbUser, currentUser]);
-
-  const isAdmin = userRole === 'admin' && Boolean(sbUser);
-  const isStaffOrAdmin = (userRole === 'admin' || userRole === 'staff') && Boolean(sbUser);
-
-  const syncUserProfile = useCallback(async (user: SupabaseUser | null) => {
-    if (!user) {
-      setCurrentUser(null);
-      setAuthReady(true);
-      return;
-    }
-
+  const [snapshot, setSnapshot] = useState<LocalSnapshot>(() => loadCachedSnapshot());
+  const [connectionStatus, setConnectionStatus] = useState<NetworkSyncStatus>('reconnecting');
+  const [connectedDevices, setConnectedDevices] = useState<number>(1);
+  const [networkUrls, setNetworkUrls] = useState<string[]>([]);
+  const [dataLoading, setDataLoading] = useState<boolean>(true);
+  const [deviceLabel, setDeviceLabelState] = useState<string>(() => {
     try {
-      const { data: existing, error: fetchErr } = await supabase
-        .from('station_users')
-        .select('*')
-        .eq('uid', user.id)
-        .maybeSingle();
-
-      if (fetchErr) {
-        if (isSchemaMissingError(fetchErr)) {
-          setSupabaseSchemaMissing(true);
-          setSupabaseError(null);
-          setCurrentUser(null);
-          return;
-        }
-        throw fetchErr;
-      }
-
-      if (existing) {
-        setCurrentUser(mapUserAccount(existing as Record<string, unknown>));
-        return;
-      }
-
-      // Falls Profil nach Schema-Erstellung noch fehlt, RPC aufrufen
-      const { data: rpcUser, error: rpcErr } = await supabase.rpc('sync_my_station_profile');
-      if (!rpcErr && rpcUser) {
-        setCurrentUser(mapUserAccount(rpcUser as Record<string, unknown>));
-        return;
-      }
-
-      const fallbackRole: UserRole =
-        user.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL ? 'admin' : 'display';
-      const fallbackProfile: UserAccount = {
-        uid: user.id,
-        email: user.email || '',
-        displayName:
-          (typeof user.user_metadata?.display_name === 'string' &&
-            user.user_metadata.display_name) ||
-          user.email?.split('@')[0] ||
-          'Mitarbeiter',
-        role: fallbackRole,
-        active: true,
-        terminalName: fallbackRole === 'admin' ? 'Leitstelle Hauptbahnhof' : 'Anzeigeterminal',
-      };
-      setCurrentUser(fallbackProfile);
-    } catch (err) {
-      console.warn('Profil-Synchronisierung:', err);
-      setAuthError(err instanceof Error ? err.message : 'Fehler beim Laden des Benutzerprofils.');
-    } finally {
-      setAuthReady(true);
+      return localStorage.getItem(DEVICE_LABEL_KEY) || 'Lokales Gerät';
+    } catch {
+      return 'Lokales Gerät';
     }
-  }, []);
+  });
 
-  // 1. Supabase Auth State
-  useEffect(() => {
-    let active = true;
-
-    void supabase.auth.getSession().then(({ data, error }) => {
-      if (!active) return;
-      if (error) {
-        setAuthError(error.message);
-      }
-      const user = data.session?.user ?? null;
-      setSbUser(user);
-      void syncUserProfile(user);
-    });
-
-    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (!active) return;
-      const user = session?.user ?? null;
-      setSbUser(user);
-      setAuthError(null);
-      void syncUserProfile(user);
-    });
-
-    return () => {
-      active = false;
-      sub.subscription.unsubscribe();
-    };
-  }, [syncUserProfile, reloadTick]);
-
-  // 2. Öffentliche Daten laden + Realtime abonnieren
-  const fetchPublicData = useCallback(async () => {
+  const setDeviceLabel = useCallback((label: string) => {
+    const clean = label.trim() || 'Lokales Gerät';
+    setDeviceLabelState(clean);
     try {
-      const [cfgRes, trainsRes, linesRes, annRes, dispRes] = await Promise.all([
-        supabase.from('station_config').select('*').eq('id', 'main').maybeSingle(),
-        supabase.from('trains').select('*').order('scheduled_departure', { ascending: true }).limit(150),
-        supabase.from('railway_lines').select('*').order('code', { ascending: true }).limit(100),
-        supabase.from('announcements').select('*').order('published_at', { ascending: false }).limit(50),
-        supabase.from('display_boards').select('*').limit(30),
-      ]);
-
-      const firstError =
-        cfgRes.error || trainsRes.error || linesRes.error || annRes.error || dispRes.error;
-
-      if (firstError) {
-        if (isSchemaMissingError(firstError)) {
-          setSupabaseSchemaMissing(true);
-          setSupabaseError(null);
-          setDataLoading(false);
-          return;
-        }
-        setSupabaseError(firstError.message);
-      } else {
-        setSupabaseSchemaMissing(false);
-        setSupabaseError(null);
-      }
-
-      if (cfgRes.data) {
-        setStationConfig(mapStationConfig(cfgRes.data as Record<string, unknown>));
-      }
-      if (trainsRes.data) {
-        setTrains((trainsRes.data as Record<string, unknown>[]).map(mapTrain));
-      }
-      if (linesRes.data) {
-        setLines((linesRes.data as Record<string, unknown>[]).map(mapRailwayLine));
-      }
-      if (annRes.data) {
-        setAnnouncements((annRes.data as Record<string, unknown>[]).map(mapAnnouncement));
-      }
-      if (dispRes.data) {
-        setDisplays((dispRes.data as Record<string, unknown>[]).map(mapDisplayBoard));
-      }
-    } catch (err) {
-      setSupabaseError(err instanceof Error ? err.message : 'Verbindung zu Supabase fehlgeschlagen.');
-    } finally {
-      setDataLoading(false);
+      localStorage.setItem(DEVICE_LABEL_KEY, clean);
+    } catch {
+      // Ignore
     }
   }, []);
 
-  const fetchStaffData = useCallback(async () => {
-    if (!sbUser || !isStaffOrAdmin || supabaseSchemaMissing) {
-      setTickets([]);
-      setTicketTemplates([]);
-      setPrinters([]);
-      return;
-    }
-
-    const [tktRes, tplRes, prnRes] = await Promise.all([
-      supabase.from('tickets').select('*').order('created_at', { ascending: false }).limit(200),
-      supabase.from('ticket_templates').select('*').limit(40),
-      supabase.from('printers').select('*').limit(30),
-    ]);
-
-    if (tktRes.data) setTickets((tktRes.data as Record<string, unknown>[]).map(mapTicketSale));
-    if (tplRes.data) setTicketTemplates((tplRes.data as Record<string, unknown>[]).map(mapTicketTemplate));
-    if (prnRes.data) setPrinters((prnRes.data as Record<string, unknown>[]).map(mapPrinterProfile));
-  }, [sbUser, isStaffOrAdmin, supabaseSchemaMissing]);
-
-  const fetchAdminData = useCallback(async () => {
-    if (!sbUser || !isAdmin || supabaseSchemaMissing) {
-      setUsers([]);
-      setRoleGrants([]);
-      setAuditLogs([]);
-      return;
-    }
-
-    const [usrRes, grantRes, logRes] = await Promise.all([
-      supabase.from('station_users').select('*').limit(100),
-      supabase.from('role_grants').select('*').limit(100),
-      supabase.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(150),
-    ]);
-
-    if (usrRes.data) setUsers((usrRes.data as Record<string, unknown>[]).map(mapUserAccount));
-    if (grantRes.data) setRoleGrants((grantRes.data as Record<string, unknown>[]).map(mapRoleGrant));
-    if (logRes.data) setAuditLogs((logRes.data as Record<string, unknown>[]).map(mapAuditLog));
-  }, [sbUser, isAdmin, supabaseSchemaMissing]);
-
-  useEffect(() => {
-    void fetchPublicData();
-  }, [fetchPublicData, isStaffOrAdmin, reloadTick]);
-
-  useEffect(() => {
-    if (!authReady) return;
-    void fetchStaffData();
-  }, [authReady, fetchStaffData, reloadTick]);
-
-  useEffect(() => {
-    if (!authReady) return;
-    void fetchAdminData();
-  }, [authReady, fetchAdminData, reloadTick]);
-
-  // 3. Supabase Realtime Subscriptions + Local BroadcastChannel
-  useEffect(() => {
-    if (supabaseSchemaMissing) return;
-
-    const channel = supabase
-      .channel('station-os-realtime')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'station_config' }, () => {
-        void fetchPublicData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'trains' }, () => {
-        void fetchPublicData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'railway_lines' }, () => {
-        void fetchPublicData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'announcements' }, () => {
-        void fetchPublicData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'display_boards' }, () => {
-        void fetchPublicData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'tickets' }, () => {
-        void fetchStaffData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'ticket_templates' }, () => {
-        void fetchStaffData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'printers' }, () => {
-        void fetchStaffData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'station_users' }, () => {
-        void fetchAdminData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'role_grants' }, () => {
-        void fetchAdminData();
-      })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'audit_logs' }, () => {
-        void fetchAdminData();
-      })
-      .subscribe();
-
-    let bc: BroadcastChannel | null = null;
-    if (typeof BroadcastChannel !== 'undefined') {
-      bc = new BroadcastChannel('station_os_sync_v1');
-      bc.onmessage = () => {
-        void fetchPublicData();
-        void fetchStaffData();
-        void fetchAdminData();
-      };
-    }
-
-    return () => {
-      void supabase.removeChannel(channel);
-      bc?.close();
-    };
-  }, [supabaseSchemaMissing, fetchPublicData, fetchStaffData, fetchAdminData]);
-
-  const notifyLocalTabs = useCallback(() => {
-    if (typeof BroadcastChannel !== 'undefined') {
-      try {
-        const bc = new BroadcastChannel('station_os_sync_v1');
-        bc.postMessage({ ts: Date.now() });
-        bc.close();
-      } catch {
-        // Ignore broadcast errors
-      }
-    }
-  }, []);
-
-  const retrySupabaseConnection = useCallback(async () => {
-    setSupabaseSchemaMissing(false);
-    setSupabaseError(null);
-    setReloadTick((x) => x + 1);
-    await fetchPublicData();
-  }, [fetchPublicData]);
-
-  const appendAuditLog = useCallback(
-    async (category: AuditLog['category'], action: string, details: string) => {
-      if (!sbUser || supabaseSchemaMissing) return;
-      try {
-        await supabase.from('audit_logs').insert({
-          id: makeId('log'),
-          category,
-          action: action.slice(0, 120),
-          details: details.slice(0, 500),
-          actor_uid: sbUser.id,
-          actor_name: authUser?.displayName || sbUser.email || 'System',
-        });
-      } catch {
-        // Non-blocking audit log failure
-      }
-    },
-    [sbUser, authUser?.displayName, supabaseSchemaMissing]
+  const authUser = useMemo<AuthUserInfo>(
+    () => ({
+      uid: clientIdRef.current,
+      email: 'lokal@netzwerk',
+      displayName: deviceLabel,
+    }),
+    [deviceLabel]
   );
 
-  const signInWithEmail = useCallback(async (email: string, password: string) => {
-    setAuthError(null);
-    const { error } = await supabase.auth.signInWithPassword({
-      email: email.trim(),
-      password,
-    });
-    if (error) {
-      const msg =
-        error.message.includes('Invalid login credentials')
-          ? 'E-Mail oder Passwort ungültig.'
-          : error.message.includes('Email not confirmed')
-            ? 'E-Mail-Adresse wurde noch nicht bestätigt. Bitte prüfen Sie Ihr Postfach oder deaktivieren Sie "Confirm email" im Supabase-Dashboard.'
-            : error.message;
-      setAuthError(msg);
-      throw new Error(msg);
-    }
+  const currentUser = useMemo<UserAccount>(
+    () => ({
+      uid: clientIdRef.current,
+      email: 'lokal@netzwerk',
+      displayName: deviceLabel,
+      role: 'admin',
+      active: true,
+      terminalName: deviceLabel,
+    }),
+    [deviceLabel]
+  );
+
+  // Persist snapshot locally as mirror/cache
+  useEffect(() => {
+    persistCachedSnapshot(snapshot);
+  }, [snapshot]);
+
+  // Fetch LAN URLs from local host (optional, graceful fallback)
+  useEffect(() => {
+    let active = true;
+    void fetch('/api/network-info')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { lanUrls?: string[] } | null) => {
+        if (active && data?.lanUrls && Array.isArray(data.lanUrls)) {
+          setNetworkUrls(data.lanUrls);
+        }
+      })
+      .catch(() => {
+        // Standalone / offline mode
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
-  const signUpWithEmail = useCallback(
-    async (
-      email: string,
-      password: string,
-      displayName: string
-    ): Promise<{ needsConfirmation: boolean }> => {
-      setAuthError(null);
-      const { data, error } = await supabase.auth.signUp({
-        email: email.trim(),
-        password,
-        options: {
-          data: {
-            display_name: displayName.trim() || email.split('@')[0],
-          },
-        },
-      });
-      if (error) {
-        setAuthError(error.message);
-        throw new Error(error.message);
+  // Same-browser tab sync (works even without WebSocket)
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const channel = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+    bcRef.current = channel;
+    channel.onmessage = (event) => {
+      const msg = event.data as {
+        type?: string;
+        payload?: Record<string, unknown>;
+        revision?: number;
+        originClientId?: string;
+      };
+      if (!msg?.type || msg.originClientId === clientIdRef.current) return;
+      setSnapshot((prev) => applyEventToSnapshot(prev, msg.type!, msg.payload || {}, msg.revision));
+    };
+    return () => {
+      channel.close();
+      bcRef.current = null;
+    };
+  }, []);
+
+  // Local-network WebSocket sync with auto-reconnect
+  useEffect(() => {
+    let unmounted = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempts = 0;
+
+    const connect = () => {
+      if (unmounted) return;
+      try {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const wsUrl = `${proto}//${window.location.host}/ws`;
+        const ws = new WebSocket(wsUrl);
+        wsRef.current = ws;
+
+        ws.onopen = () => {
+          if (unmounted) return;
+          attempts = 0;
+          setConnectionStatus('connected');
+          setDataLoading(false);
+
+          // Flush any local mutations made while reconnecting
+          const queued = pendingQueueRef.current.splice(0);
+          for (const item of queued) {
+            ws.send(
+              JSON.stringify({
+                ...item,
+                clientId: clientIdRef.current,
+              })
+            );
+          }
+        };
+
+        ws.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(String(event.data)) as {
+              type?: string;
+              payload?: Record<string, unknown>;
+              revision?: number;
+              connectedClients?: number;
+            };
+            if (!msg?.type) return;
+
+            if (msg.type === 'presence:update') {
+              if (typeof msg.connectedClients === 'number') {
+                setConnectedDevices(msg.connectedClients);
+              }
+              return;
+            }
+
+            setSnapshot((prev) =>
+              applyEventToSnapshot(prev, msg.type!, msg.payload || {}, msg.revision)
+            );
+            setDataLoading(false);
+          } catch {
+            // Ignore malformed WS message
+          }
+        };
+
+        ws.onclose = () => {
+          wsRef.current = null;
+          if (unmounted) return;
+          attempts += 1;
+          setConnectionStatus(attempts > 3 ? 'local-only' : 'reconnecting');
+          setDataLoading(false);
+          const delay = Math.min(10000, 1200 * Math.pow(1.4, Math.min(attempts, 6)));
+          reconnectTimer = setTimeout(connect, delay);
+        };
+
+        ws.onerror = () => {
+          ws.close();
+        };
+      } catch {
+        setConnectionStatus('local-only');
+        setDataLoading(false);
       }
-      return { needsConfirmation: !data.session };
+    };
+
+    connect();
+
+    return () => {
+      unmounted = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      wsRef.current?.close();
+      wsRef.current = null;
+    };
+  }, []);
+
+  const dispatchMutation = useCallback(
+    (type: string, payload: Record<string, unknown>) => {
+      // 1) Optimistic local update
+      setSnapshot((prev) => applyEventToSnapshot(prev, type, payload));
+
+      // 2) Broadcast to other tabs in the same browser immediately
+      bcRef.current?.postMessage({
+        type,
+        payload,
+        originClientId: clientIdRef.current,
+      });
+
+      // 3) Send over local network WebSocket so every device on WLAN/LAN updates in real time
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type,
+            payload,
+            clientId: clientIdRef.current,
+          })
+        );
+      } else {
+        pendingQueueRef.current.push({ type, payload });
+        if (pendingQueueRef.current.length > 60) {
+          pendingQueueRef.current.shift();
+        }
+      }
     },
     []
   );
 
-  const logout = useCallback(async () => {
-    await supabase.auth.signOut();
-    setCurrentUser(null);
-  }, []);
+  const appendAuditLog = useCallback(
+    (category: AuditLog['category'], action: string, details: string) => {
+      const log: AuditLog = {
+        id: makeLocalId('log'),
+        category,
+        action,
+        details,
+        actorUid: clientIdRef.current,
+        actorName: deviceLabel,
+        createdAt: new Date().toISOString(),
+      };
+      dispatchMutation('log:append', { log });
+    },
+    [deviceLabel, dispatchMutation]
+  );
 
   const saveStationConfig = useCallback(
     async (cfg: StationConfig) => {
-      if (!sbUser) throw new Error('Nicht angemeldet.');
-      const { error } = await supabase.from('station_config').upsert({
-        id: 'main',
-        station_name: cfg.stationName.trim(),
-        station_code: cfg.stationCode.trim(),
-        platform_count: Math.max(1, Math.min(60, Math.round(cfg.platformCount))),
-        default_language: cfg.defaultLanguage,
-        operators: cfg.operators.slice(0, 25),
-        train_types: cfg.trainTypes.slice(0, 20),
-        announcement_defaults: cfg.announcementDefaults,
-        updated_at: new Date().toISOString(),
-        updated_by: sbUser.id,
-      });
-      if (error) throw new Error(error.message);
-      setStationConfig(cfg);
-      await appendAuditLog('system', 'Bahnhofseinstellungen gespeichert', cfg.stationName);
-      notifyLocalTabs();
+      const next: StationConfig = {
+        ...cfg,
+        updatedAt: new Date().toISOString(),
+        updatedBy: deviceLabel,
+      };
+      dispatchMutation('config:save', { config: next });
+      appendAuditLog('system', 'Bahnhofseinstellungen gespeichert', `Bahnhof: ${cfg.stationName}`);
     },
-    [sbUser, appendAuditLog, notifyLocalTabs]
+    [deviceLabel, dispatchMutation, appendAuditLog]
   );
 
   const saveTrain = useCallback(
     async (train: Omit<TrainService, 'updatedAt' | 'updatedBy'>) => {
-      if (!sbUser) throw new Error('Nicht angemeldet.');
-      const row = {
-        id: train.id,
-        train_number: train.trainNumber.trim(),
-        line_id: train.lineId || null,
-        line_code: train.lineCode || null,
-        line_color: train.lineColor || null,
-        train_type: train.trainType.trim(),
-        operator: train.operator.trim(),
-        origin: train.origin.trim(),
-        destination: train.destination.trim(),
-        via_stops: train.viaStops.slice(0, 30),
-        direction: train.direction,
-        scheduled_platform: train.scheduledPlatform.trim(),
-        actual_platform: train.actualPlatform.trim(),
-        scheduled_departure: train.scheduledDeparture,
-        scheduled_arrival: train.scheduledArrival,
-        actual_departure: train.actualDeparture,
-        actual_arrival: train.actualArrival,
-        delay_minutes: Math.max(0, Math.min(600, Math.round(train.delayMinutes))),
-        status: train.status,
-        info_text: train.infoText ? train.infoText.slice(0, 240) : null,
-        coach_sequence: train.coachSequence ? train.coachSequence.slice(0, 200) : null,
-        published: train.published,
-        last_published_event_id: train.lastPublishedEventId || null,
-        published_at: train.published ? new Date().toISOString() : null,
-        updated_at: new Date().toISOString(),
-        updated_by: sbUser.id,
+      const full: TrainService = {
+        ...train,
+        updatedAt: new Date().toISOString(),
+        updatedBy: deviceLabel,
       };
-      const { error } = await supabase.from('trains').upsert(row);
-      if (error) throw new Error(error.message);
-      await fetchPublicData();
-      await appendAuditLog(
-        'train',
-        `Zug ${train.trainNumber} gespeichert`,
-        `${train.origin} -> ${train.destination} · Gleis ${train.actualPlatform} · Status: ${train.status}`
-      );
-      notifyLocalTabs();
+      dispatchMutation('train:upsert', { train: full });
+      appendAuditLog('train', 'Zug gespeichert', `${train.trainNumber} → ${train.destination} (Gleis ${train.actualPlatform})`);
     },
-    [sbUser, fetchPublicData, appendAuditLog, notifyLocalTabs]
+    [deviceLabel, dispatchMutation, appendAuditLog]
   );
 
   const deleteTrain = useCallback(
     async (trainId: string) => {
-      const { error } = await supabase.from('trains').delete().eq('id', trainId);
-      if (error) throw new Error(error.message);
-      await fetchPublicData();
-      await appendAuditLog('train', 'Zug gelöscht', `ID: ${trainId}`);
-      notifyLocalTabs();
+      dispatchMutation('train:delete', { trainId });
+      appendAuditLog('train', 'Zug gelöscht', `ID: ${trainId}`);
     },
-    [fetchPublicData, appendAuditLog, notifyLocalTabs]
+    [dispatchMutation, appendAuditLog]
   );
 
   const publishAnnouncement = useCallback(
@@ -833,41 +738,28 @@ export function StationProvider({ children }: { children: React.ReactNode }) {
       trainId?: string;
       trainNumber?: string;
     }): Promise<AnnouncementEvent> => {
-      if (!sbUser) throw new Error('Nicht angemeldet.');
-      const id = makeId('ann');
-      const eventId = makeId('evt');
-      const nowIso = new Date().toISOString();
-
-      const row = {
-        id,
-        event_id: eventId,
-        train_id: params.trainId || null,
-        train_number: params.trainNumber || null,
+      const eventId = makeLocalId('ev');
+      const ann: AnnouncementEvent = {
+        id: eventId,
+        eventId,
+        trainId: params.trainId,
+        trainNumber: params.trainNumber,
         type: params.type,
-        title: params.title.trim().slice(0, 140),
-        message_text: params.messageText.trim().slice(0, 1000),
-        play_gong: params.playGong,
+        title: params.title,
+        messageText: params.messageText,
+        playGong: params.playGong,
         priority: params.priority,
-        target_display_ids: params.targetDisplayIds.length > 0 ? params.targetDisplayIds : ['ALL'],
-        volume_override:
-          typeof params.volumeOverride === 'number'
-            ? Math.max(0, Math.min(100, Math.round(params.volumeOverride)))
-            : null,
-        created_by: sbUser.id,
-        created_by_name: authUser?.displayName || sbUser.email || 'Leitstelle',
-        published_at: nowIso,
+        targetDisplayIds: params.targetDisplayIds.length > 0 ? params.targetDisplayIds : ['ALL'],
+        volumeOverride: params.volumeOverride,
+        createdBy: clientIdRef.current,
+        createdByName: deviceLabel,
+        publishedAt: new Date().toISOString(),
       };
-
-      const { error } = await supabase.from('announcements').insert(row);
-      if (error) throw new Error(error.message);
-
-      await fetchPublicData();
-      await appendAuditLog('announcement', `Durchsage veröffentlicht: ${params.title}`, params.messageText);
-      notifyLocalTabs();
-
-      return mapAnnouncement(row as unknown as Record<string, unknown>);
+      dispatchMutation('announcement:create', { announcement: ann });
+      appendAuditLog('announcement', 'Durchsage veröffentlicht', params.title);
+      return ann;
     },
-    [sbUser, authUser?.displayName, fetchPublicData, appendAuditLog, notifyLocalTabs]
+    [deviceLabel, dispatchMutation, appendAuditLog]
   );
 
   const publishTrainDelayOrChange = useCallback(
@@ -883,45 +775,44 @@ export function StationProvider({ children }: { children: React.ReactNode }) {
       playGong?: boolean;
       targetDisplayIds?: string[];
     }) => {
-      if (!sbUser) throw new Error('Nicht angemeldet.');
       const { train } = params;
       const delay = params.delayMinutes ?? train.delayMinutes;
-      const nextPlatform = params.actualPlatform ?? train.actualPlatform;
-      const nextDeparture = addMinutesToTime(train.scheduledDeparture, delay);
-      const nextArrival = addMinutesToTime(train.scheduledArrival, delay);
-      const nextStatus: TrainService['status'] =
-        params.status ??
-        (nextPlatform !== train.scheduledPlatform
-          ? 'Geändertes Gleis'
-          : delay >= 10
-            ? 'Verspätet'
-            : delay > 0
-              ? 'Wenige Minuten verspätet'
-              : 'Pünktlich');
+      const actualPlatform = params.actualPlatform ?? train.actualPlatform;
+      const status = params.status ?? train.status;
+      const actualDeparture = addMinutesToTime(train.scheduledDeparture, delay);
+      const actualArrival = addMinutesToTime(train.scheduledArrival, delay);
+      const eventId = makeLocalId('evt');
 
-      const eventId = makeId('evt');
-      const updatedTrain: Omit<TrainService, 'updatedAt' | 'updatedBy'> = {
+      const updatedTrain: TrainService = {
         ...train,
         delayMinutes: delay,
-        actualPlatform: nextPlatform,
-        actualDeparture: nextDeparture,
-        actualArrival: nextArrival,
-        status: nextStatus,
+        actualPlatform,
+        status,
+        actualDeparture,
+        actualArrival,
         infoText: params.infoText ?? train.infoText,
-        published: true,
         lastPublishedEventId: eventId,
+        published: true,
+        publishedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        updatedBy: deviceLabel,
       };
 
-      await saveTrain(updatedTrain);
+      dispatchMutation('train:upsert', { train: updatedTrain });
+      appendAuditLog(
+        'delay',
+        `Disposition ${train.trainNumber}`,
+        `Status: ${status}, Verspätung: +${delay} Min., Gleis ${actualPlatform}`
+      );
 
       if (params.publishAnnouncementFlag) {
         const annType: AnnouncementType =
-          params.announcementType ??
-          (nextStatus === 'Entfällt'
+          params.announcementType ||
+          (status === 'Entfällt'
             ? 'cancellation'
-            : nextStatus === 'Ersatzverkehr'
+            : status === 'Ersatzverkehr'
               ? 'replacement'
-              : nextPlatform !== train.scheduledPlatform
+              : actualPlatform !== train.scheduledPlatform
                 ? 'platform_change'
                 : delay > 0
                   ? 'delay'
@@ -929,7 +820,7 @@ export function StationProvider({ children }: { children: React.ReactNode }) {
 
         const generated = generateAnnouncementText({
           type: annType,
-          train: { ...updatedTrain },
+          train: updatedTrain,
         });
 
         await publishAnnouncement({
@@ -937,98 +828,59 @@ export function StationProvider({ children }: { children: React.ReactNode }) {
           title: generated.title,
           messageText: params.customAnnouncementText?.trim() || generated.messageText,
           playGong: params.playGong ?? true,
-          priority: nextStatus === 'Entfällt' ? 'urgent' : 'high',
-          targetDisplayIds: params.targetDisplayIds ?? ['ALL'],
+          priority: status === 'Entfällt' ? 'urgent' : 'high',
+          targetDisplayIds: params.targetDisplayIds || ['ALL'],
           trainId: train.id,
           trainNumber: train.trainNumber,
         });
       }
     },
-    [sbUser, saveTrain, publishAnnouncement]
+    [deviceLabel, dispatchMutation, appendAuditLog, publishAnnouncement]
   );
 
   const deleteAnnouncement = useCallback(
     async (id: string) => {
-      const { error } = await supabase.from('announcements').delete().eq('id', id);
-      if (error) throw new Error(error.message);
-      await fetchPublicData();
-      notifyLocalTabs();
+      dispatchMutation('announcement:delete', { id });
     },
-    [fetchPublicData, notifyLocalTabs]
+    [dispatchMutation]
   );
 
   const saveLine = useCallback(
     async (line: Omit<RailwayLine, 'createdAt' | 'updatedAt'> & { createdAt?: unknown }) => {
-      const { error } = await supabase.from('railway_lines').upsert({
-        id: line.id,
-        code: line.code.trim(),
-        name: line.name.trim(),
-        train_type: line.trainType.trim(),
-        operator: line.operator.trim(),
-        color: line.color,
-        text_color: line.textColor,
-        stops: line.stops.slice(0, 50),
-        active: line.active,
-        updated_at: new Date().toISOString(),
-      });
-      if (error) throw new Error(error.message);
-      await fetchPublicData();
-      await appendAuditLog(
-        'line',
-        `Linie ${line.code} gespeichert`,
-        `${line.name} (${line.stops.length} Halte)`
-      );
-      notifyLocalTabs();
+      const now = new Date().toISOString();
+      const full: RailwayLine = {
+        ...line,
+        createdAt: line.createdAt || now,
+        updatedAt: now,
+      };
+      dispatchMutation('line:upsert', { line: full });
+      appendAuditLog('line', 'Linie gespeichert', `${line.code} · ${line.name}`);
     },
-    [fetchPublicData, appendAuditLog, notifyLocalTabs]
+    [dispatchMutation, appendAuditLog]
   );
 
   const deleteLine = useCallback(
     async (lineId: string) => {
-      const { error } = await supabase.from('railway_lines').delete().eq('id', lineId);
-      if (error) throw new Error(error.message);
-      await fetchPublicData();
-      await appendAuditLog('line', 'Linie gelöscht', `ID: ${lineId}`);
-      notifyLocalTabs();
+      dispatchMutation('line:delete', { lineId });
+      appendAuditLog('line', 'Linie gelöscht', `ID: ${lineId}`);
     },
-    [fetchPublicData, appendAuditLog, notifyLocalTabs]
+    [dispatchMutation, appendAuditLog]
   );
 
   const saveDisplay = useCallback(
     async (display: Omit<DisplayBoard, 'updatedAt'>) => {
-      const { error } = await supabase.from('display_boards').upsert({
-        id: display.id,
-        name: display.name.trim(),
-        mode: display.mode,
-        auto_switch_seconds: display.autoSwitchSeconds,
-        theme: display.theme,
-        font_size: display.fontSize,
-        platform_filter: display.platformFilter || '',
-        max_rows: display.maxRows,
-        audio_enabled: display.audioEnabled,
-        volume: display.volume,
-        show_clock: display.showClock !== false,
-        ticker_text: display.tickerText || '',
-        active: display.active,
-        updated_at: new Date().toISOString(),
-      });
-      if (error) throw new Error(error.message);
-      await fetchPublicData();
-      await appendAuditLog('display', `Anzeigetafel ${display.name} gespeichert`, `Modus: ${display.mode}`);
-      notifyLocalTabs();
+      const full: DisplayBoard = { ...display, updatedAt: new Date().toISOString() };
+      dispatchMutation('display:upsert', { display: full });
+      appendAuditLog('display', 'Anzeigetafel gespeichert', display.name);
     },
-    [fetchPublicData, appendAuditLog, notifyLocalTabs]
+    [dispatchMutation, appendAuditLog]
   );
 
   const deleteDisplay = useCallback(
     async (displayId: string) => {
-      const { error } = await supabase.from('display_boards').delete().eq('id', displayId);
-      if (error) throw new Error(error.message);
-      await fetchPublicData();
-      await appendAuditLog('display', 'Anzeigetafel gelöscht', `ID: ${displayId}`);
-      notifyLocalTabs();
+      dispatchMutation('display:delete', { displayId });
     },
-    [fetchPublicData, appendAuditLog, notifyLocalTabs]
+    [dispatchMutation]
   );
 
   const createTicket = useCallback(
@@ -1046,446 +898,176 @@ export function StationProvider({ children }: { children: React.ReactNode }) {
         | 'updatedAt'
       >
     ): Promise<TicketSale> => {
-      if (!sbUser) throw new Error('Bitte melden Sie sich am Mitarbeiter-PC an.');
-      const id = makeId('tkt');
-      const seq = String(Math.floor(100000 + Math.random() * 899999));
-      const ticketNumber = `${stationConfig.stationCode || 'DB'}-${new Date().getFullYear()}-${seq}`;
-      const nowIso = new Date().toISOString();
-
-      const row = {
-        id,
-        ticket_number: ticketNumber,
-        origin: payload.origin.trim(),
-        destination: payload.destination.trim(),
-        travel_date: payload.travelDate,
-        departure_time: payload.departureTime,
-        arrival_time: payload.arrivalTime || null,
-        train_number: payload.trainNumber || null,
-        travel_class: payload.travelClass,
-        adults: Math.max(0, Math.round(payload.adults)),
-        children: Math.max(0, Math.round(payload.children)),
-        trip_type: payload.tripType,
-        price_cents: Math.max(0, Math.round(payload.priceCents)),
-        currency: 'EUR',
-        train_binding: payload.trainBinding,
-        coach: payload.coach || null,
-        seat: payload.seat || null,
-        ticket_type: payload.ticketType.trim(),
-        notes: payload.notes ? payload.notes.slice(0, 300) : null,
-        operator_name: payload.operatorName || null,
-        template_id: payload.templateId || null,
+      const now = new Date().toISOString();
+      const code = snapshot.stationConfig.stationCode || 'ST';
+      const ticketNumber = `${code}-${new Date().getFullYear()}-${String(
+        Math.floor(100000 + Math.random() * 899999)
+      )}`;
+      const ticket: TicketSale = {
+        ...payload,
+        id: makeLocalId('tkt'),
+        ticketNumber,
         status: 'active',
-        reprint_count: 0,
-        sold_by_uid: sbUser.id,
-        sold_by_name: authUser?.displayName || sbUser.email || 'Mitarbeiter',
-        terminal_name: currentUser?.terminalName || 'Schalter 1',
-        created_at: nowIso,
-        updated_at: nowIso,
+        reprintCount: 0,
+        soldByUid: clientIdRef.current,
+        soldByName: deviceLabel,
+        terminalName: deviceLabel,
+        createdAt: now,
+        updatedAt: now,
       };
-
-      const { error } = await supabase.from('tickets').insert(row);
-      if (error) throw new Error(error.message);
-
-      await fetchStaffData();
-      await appendAuditLog(
+      dispatchMutation('ticket:create', { ticket });
+      appendAuditLog(
         'ticket',
-        `Fahrkarte ${ticketNumber} verkauft`,
-        `${payload.origin} -> ${payload.destination} · ${(payload.priceCents / 100).toFixed(2)} EUR`
+        `Fahrkarte verkauft: ${ticketNumber}`,
+        `${ticket.origin} → ${ticket.destination} (${(ticket.priceCents / 100).toFixed(2).replace('.', ',')} EUR)`
       );
-      notifyLocalTabs();
-
-      return mapTicketSale(row as unknown as Record<string, unknown>);
+      return ticket;
     },
-    [sbUser, authUser?.displayName, currentUser?.terminalName, stationConfig.stationCode, fetchStaffData, appendAuditLog, notifyLocalTabs]
+    [snapshot.stationConfig.stationCode, deviceLabel, dispatchMutation, appendAuditLog]
   );
 
   const reprintTicket = useCallback(
     async (ticket: TicketSale) => {
-      const nextCount = (ticket.reprintCount || 0) + 1;
-      const { error } = await supabase
-        .from('tickets')
-        .update({ reprint_count: nextCount, updated_at: new Date().toISOString() })
-        .eq('id', ticket.id);
-      if (error) throw new Error(error.message);
-      await fetchStaffData();
-      await appendAuditLog(
-        'ticket',
-        `Fahrkarte ${ticket.ticketNumber} nachgedruckt`,
-        `Kopie #${nextCount}`
-      );
-      notifyLocalTabs();
+      dispatchMutation('ticket:reprint', { ticketId: ticket.id });
     },
-    [fetchStaffData, appendAuditLog, notifyLocalTabs]
+    [dispatchMutation]
   );
 
   const cancelTicket = useCallback(
     async (ticket: TicketSale, nextStatus: 'cancelled' | 'refunded' = 'cancelled') => {
-      const { error } = await supabase
-        .from('tickets')
-        .update({ status: nextStatus, updated_at: new Date().toISOString() })
-        .eq('id', ticket.id);
-      if (error) throw new Error(error.message);
-      await fetchStaffData();
-      await appendAuditLog('ticket', `Fahrkarte ${ticket.ticketNumber} storniert`, `Status: ${nextStatus}`);
-      notifyLocalTabs();
+      dispatchMutation('ticket:cancel', { ticketId: ticket.id, status: nextStatus });
+      appendAuditLog('ticket', `Fahrkarte storniert: ${ticket.ticketNumber}`, `Status: ${nextStatus}`);
     },
-    [fetchStaffData, appendAuditLog, notifyLocalTabs]
+    [dispatchMutation, appendAuditLog]
   );
 
   const saveTicketTemplate = useCallback(
     async (tpl: Omit<TicketTemplate, 'createdBy' | 'updatedAt'> & { createdBy?: string }) => {
-      if (!sbUser) throw new Error('Nicht angemeldet.');
-      const { error } = await supabase.from('ticket_templates').upsert({
-        id: tpl.id,
-        name: tpl.name.trim(),
-        paper_format: tpl.paperFormat,
-        width_mm: tpl.widthMm,
-        height_mm: tpl.heightMm,
-        background_color: tpl.backgroundColor,
-        accent_color: tpl.accentColor,
-        elements: tpl.elements,
-        is_default: tpl.isDefault,
-        created_by: tpl.createdBy || sbUser.id,
-        updated_at: new Date().toISOString(),
-      });
-      if (error) throw new Error(error.message);
-      await fetchStaffData();
-      await appendAuditLog('ticket', `Ticketvorlage "${tpl.name}" gespeichert`, `Format: ${tpl.paperFormat}`);
-      notifyLocalTabs();
+      const full: TicketTemplate = {
+        ...tpl,
+        createdBy: tpl.createdBy || deviceLabel,
+        updatedAt: new Date().toISOString(),
+      };
+      dispatchMutation('template:upsert', { template: full });
+      appendAuditLog('ticket', 'Ticketvorlage gespeichert', tpl.name);
     },
-    [sbUser, fetchStaffData, appendAuditLog, notifyLocalTabs]
+    [deviceLabel, dispatchMutation, appendAuditLog]
   );
 
   const deleteTicketTemplate = useCallback(
     async (templateId: string) => {
-      const { error } = await supabase.from('ticket_templates').delete().eq('id', templateId);
-      if (error) throw new Error(error.message);
-      await fetchStaffData();
-      notifyLocalTabs();
+      dispatchMutation('template:delete', { templateId });
     },
-    [fetchStaffData, notifyLocalTabs]
+    [dispatchMutation]
   );
 
   const savePrinter = useCallback(
     async (printer: Omit<PrinterProfile, 'updatedBy' | 'updatedAt'>) => {
-      if (!sbUser) throw new Error('Nicht angemeldet.');
-      const { error } = await supabase.from('printers').upsert({
-        id: printer.id,
-        name: printer.name.trim(),
-        connection_type: printer.connectionType,
-        paper_format: printer.paperFormat,
-        dpi: Math.max(72, Math.min(1200, Math.round(printer.dpi))),
-        quality: printer.quality,
-        is_default: printer.isDefault,
-        bluetooth_device_name: printer.bluetoothDeviceName || null,
-        last_tested_at: printer.lastTestedAt || null,
-        updated_by: sbUser.id,
-        updated_at: new Date().toISOString(),
-      });
-      if (error) throw new Error(error.message);
-      await fetchStaffData();
-      await appendAuditLog('system', `Drucker "${printer.name}" konfiguriert`, printer.connectionType);
-      notifyLocalTabs();
+      const full: PrinterProfile = {
+        ...printer,
+        connectionType: 'bluetooth',
+        updatedBy: deviceLabel,
+        updatedAt: new Date().toISOString(),
+      };
+      dispatchMutation('printer:upsert', { printer: full });
     },
-    [sbUser, fetchStaffData, appendAuditLog, notifyLocalTabs]
+    [deviceLabel, dispatchMutation]
   );
 
   const deletePrinter = useCallback(
     async (printerId: string) => {
-      const { error } = await supabase.from('printers').delete().eq('id', printerId);
-      if (error) throw new Error(error.message);
-      await fetchStaffData();
-      notifyLocalTabs();
+      dispatchMutation('printer:delete', { printerId });
     },
-    [fetchStaffData, notifyLocalTabs]
+    [dispatchMutation]
   );
 
-  const upsertRoleGrant = useCallback(
-    async (params: { email: string; role: UserRole; displayName?: string; terminalName?: string }) => {
-      if (!sbUser) throw new Error('Nicht angemeldet.');
-      const emailLower = params.email.trim().toLowerCase();
-      const key = sanitizeEmailKey(emailLower);
-      const { error } = await supabase.from('role_grants').upsert({
-        id: key,
-        email: emailLower,
-        role: params.role,
-        display_name: params.displayName?.trim() || null,
-        terminal_name: params.terminalName?.trim() || null,
-        granted_by: sbUser.id,
-      });
-      if (error) throw new Error(error.message);
-      await fetchAdminData();
-      await appendAuditLog('user', `Rolle vorab freigegeben`, `${params.email} -> ${params.role}`);
-      notifyLocalTabs();
-    },
-    [sbUser, fetchAdminData, appendAuditLog, notifyLocalTabs]
-  );
-
-  const deleteRoleGrant = useCallback(
-    async (grantId: string) => {
-      const { error } = await supabase.from('role_grants').delete().eq('id', grantId);
-      if (error) throw new Error(error.message);
-      await fetchAdminData();
-      notifyLocalTabs();
-    },
-    [fetchAdminData, notifyLocalTabs]
-  );
-
-  const updateUserAccount = useCallback(
-    async (
-      uid: string,
-      patch: { role: UserRole; active: boolean; displayName: string; terminalName?: string }
-    ) => {
-      const { error } = await supabase
-        .from('station_users')
-        .update({
-          role: patch.role,
-          active: patch.active,
-          display_name: patch.displayName.trim(),
-          terminal_name: patch.terminalName?.trim() || '',
-          updated_at: new Date().toISOString(),
-        })
-        .eq('uid', uid);
-      if (error) throw new Error(error.message);
-      await fetchAdminData();
-      await appendAuditLog(
-        'user',
-        `Benutzerrechte geändert`,
-        `${patch.displayName} -> ${patch.role} (${patch.active ? 'aktiv' : 'gesperrt'})`
-      );
-      notifyLocalTabs();
-    },
-    [fetchAdminData, appendAuditLog, notifyLocalTabs]
-  );
+  // Kept as no-op compatibility hooks since accounts/login are removed
+  const upsertRoleGrant = useCallback(async () => {}, []);
+  const deleteRoleGrant = useCallback(async () => {}, []);
+  const updateUserAccount = useCallback(async () => {}, []);
 
   const loadSampleData = useCallback(async () => {
-    if (!sbUser) throw new Error('Bitte als Administrator anmelden.');
-    const uid = sbUser.id;
-    const nowIso = new Date().toISOString();
+    const fresh = createDefaultSnapshot();
+    fresh.revision = snapshot.revision + 1;
+    setSnapshot(fresh);
+    persistCachedSnapshot(fresh);
+    bcRef.current?.postMessage({
+      type: 'sync:init',
+      payload: { state: fresh },
+      revision: fresh.revision,
+      originClientId: clientIdRef.current,
+    });
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'state:seed',
+          payload: {},
+          clientId: clientIdRef.current,
+        })
+      );
+    }
+  }, [snapshot.revision]);
 
-    const cfgErr = (
-      await supabase.from('station_config').upsert({
-        id: 'main',
-        station_name: DEFAULT_STATION_CONFIG.stationName,
-        station_code: DEFAULT_STATION_CONFIG.stationCode,
-        platform_count: DEFAULT_STATION_CONFIG.platformCount,
-        default_language: DEFAULT_STATION_CONFIG.defaultLanguage,
-        operators: DEFAULT_STATION_CONFIG.operators,
-        train_types: DEFAULT_STATION_CONFIG.trainTypes,
-        announcement_defaults: DEFAULT_STATION_CONFIG.announcementDefaults,
-        updated_at: nowIso,
-        updated_by: uid,
-      })
-    ).error;
-    if (cfgErr) throw new Error(cfgErr.message);
-
-    const linesRows = buildSampleLines().map((l) => ({
-      id: l.id,
-      code: l.code,
-      name: l.name,
-      train_type: l.trainType,
-      operator: l.operator,
-      color: l.color,
-      text_color: l.textColor,
-      stops: l.stops,
-      active: l.active,
-      updated_at: nowIso,
-    }));
-    const linesErr = (await supabase.from('railway_lines').upsert(linesRows)).error;
-    if (linesErr) throw new Error(linesErr.message);
-
-    const trainRows = buildSampleTrains(uid).map((t) => ({
-      id: t.id,
-      train_number: t.trainNumber,
-      line_id: t.lineId || null,
-      line_code: t.lineCode || null,
-      line_color: t.lineColor || null,
-      train_type: t.trainType,
-      operator: t.operator,
-      origin: t.origin,
-      destination: t.destination,
-      via_stops: t.viaStops,
-      direction: t.direction,
-      scheduled_platform: t.scheduledPlatform,
-      actual_platform: t.actualPlatform,
-      scheduled_departure: t.scheduledDeparture,
-      scheduled_arrival: t.scheduledArrival,
-      actual_departure: t.actualDeparture,
-      actual_arrival: t.actualArrival,
-      delay_minutes: t.delayMinutes,
-      status: t.status,
-      info_text: t.infoText || null,
-      coach_sequence: t.coachSequence || null,
-      published: t.published,
-      published_at: nowIso,
-      updated_at: nowIso,
-      updated_by: uid,
-    }));
-    const trErr = (await supabase.from('trains').upsert(trainRows)).error;
-    if (trErr) throw new Error(trErr.message);
-
-    const dispRows = buildSampleDisplays().map((d) => ({
-      id: d.id,
-      name: d.name,
-      mode: d.mode,
-      auto_switch_seconds: d.autoSwitchSeconds,
-      theme: d.theme,
-      font_size: d.fontSize,
-      platform_filter: d.platformFilter || '',
-      max_rows: d.maxRows,
-      audio_enabled: d.audioEnabled,
-      volume: d.volume,
-      show_clock: d.showClock !== false,
-      ticker_text: d.tickerText || '',
-      active: d.active,
-      updated_at: nowIso,
-    }));
-    const dispErr = (await supabase.from('display_boards').upsert(dispRows)).error;
-    if (dispErr) throw new Error(dispErr.message);
-
-    const tplRows = buildDefaultTicketTemplates(uid).map((t) => ({
-      id: t.id,
-      name: t.name,
-      paper_format: t.paperFormat,
-      width_mm: t.widthMm,
-      height_mm: t.heightMm,
-      background_color: t.backgroundColor,
-      accent_color: t.accentColor,
-      elements: t.elements,
-      is_default: t.isDefault,
-      created_by: uid,
-      updated_at: nowIso,
-    }));
-    const tplErr = (await supabase.from('ticket_templates').upsert(tplRows)).error;
-    if (tplErr) throw new Error(tplErr.message);
-
-    const prnRows = buildDefaultPrinters(uid).map((p) => ({
-      id: p.id,
-      name: p.name,
-      connection_type: p.connectionType,
-      paper_format: p.paperFormat,
-      dpi: p.dpi,
-      quality: p.quality,
-      is_default: p.isDefault,
-      updated_by: uid,
-      updated_at: nowIso,
-    }));
-    const prnErr = (await supabase.from('printers').upsert(prnRows)).error;
-    if (prnErr) throw new Error(prnErr.message);
-
-    await Promise.all([fetchPublicData(), fetchStaffData(), fetchAdminData()]);
-    await appendAuditLog(
-      'system',
-      'Testmodus-Beispieldaten geladen',
-      'Linien, Züge, Anzeigetafeln, Vorlagen und Drucker in Supabase initialisiert.'
-    );
-    notifyLocalTabs();
-  }, [sbUser, fetchPublicData, fetchStaffData, fetchAdminData, appendAuditLog, notifyLocalTabs]);
-
-  const exportBackupJson = useCallback((): string => {
+  const exportBackupJson = useCallback(() => {
     return JSON.stringify(
       {
         exportedAt: new Date().toISOString(),
-        stationConfig,
-        lines,
-        trains,
-        displays,
-        ticketTemplates,
-        printers,
+        mode: 'local-network',
+        stationConfig: snapshot.stationConfig,
+        trains: snapshot.trains,
+        lines: snapshot.lines,
+        displays: snapshot.displays,
+        ticketTemplates: snapshot.ticketTemplates,
+        tickets: snapshot.tickets,
+        announcements: snapshot.announcements,
       },
       null,
       2
     );
-  }, [stationConfig, lines, trains, displays, ticketTemplates, printers]);
+  }, [snapshot]);
 
   const importScheduleJson = useCallback(
     async (rawJson: string): Promise<number> => {
-      if (!sbUser) throw new Error('Nicht angemeldet.');
-      const parsed = JSON.parse(rawJson);
-      const items: unknown[] = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray(parsed?.trains)
-          ? parsed.trains
-          : [];
-      if (items.length === 0) {
-        throw new Error('Keine gültigen Zugdatensätze im Import gefunden.');
+      const parsed = JSON.parse(rawJson) as { trains?: TrainService[] } | TrainService[];
+      const incoming = Array.isArray(parsed) ? parsed : parsed?.trains;
+      if (!Array.isArray(incoming)) {
+        throw new Error('JSON muss ein Array oder ein Objekt mit dem Feld "trains" enthalten.');
       }
-
-      const nowIso = new Date().toISOString();
-      const rows = items
-        .slice(0, 50)
-        .map((raw) => raw as Partial<TrainService>)
-        .filter((item) => Boolean(item.trainNumber && item.destination))
-        .map((item) => {
-          const id = item.id && /^[a-zA-Z0-9_-]+$/.test(item.id) ? item.id : makeId('train');
-          const schedDep = item.scheduledDeparture || '12:00';
-          const schedArr = item.scheduledArrival || schedDep;
-          const delay =
-            typeof item.delayMinutes === 'number' ? Math.max(0, Math.round(item.delayMinutes)) : 0;
-          return {
-            id,
-            train_number: String(item.trainNumber).slice(0, 32),
-            train_type: String(item.trainType || 'RE').slice(0, 24),
-            operator: String(item.operator || 'DB Regio').slice(0, 100),
-            origin: String(item.origin || stationConfig.stationName).slice(0, 120),
-            destination: String(item.destination).slice(0, 120),
-            via_stops: Array.isArray(item.viaStops) ? item.viaStops.slice(0, 30).map(String) : [],
-            direction:
-              item.direction === 'arrival' || item.direction === 'through'
-                ? item.direction
-                : 'departure',
-            scheduled_platform: String(item.scheduledPlatform || '1').slice(0, 16),
-            actual_platform: String(item.actualPlatform || item.scheduledPlatform || '1').slice(0, 16),
-            scheduled_departure: schedDep,
-            scheduled_arrival: schedArr,
-            actual_departure: addMinutesToTime(schedDep, delay),
-            actual_arrival: addMinutesToTime(schedArr, delay),
-            delay_minutes: delay,
-            status: item.status || (delay > 0 ? 'Verspätet' : 'Pünktlich'),
-            published: item.published !== false,
-            published_at: nowIso,
-            updated_at: nowIso,
-            updated_by: sbUser.id,
-          };
-        });
-
-      const { error } = await supabase.from('trains').upsert(rows);
-      if (error) throw new Error(error.message);
-
-      await fetchPublicData();
-      await appendAuditLog('system', 'Fahrplan importiert', `${rows.length} Züge importiert.`);
-      notifyLocalTabs();
-      return rows.length;
+      const valid = incoming.filter((t) => t && t.id && t.trainNumber);
+      dispatchMutation('state:import-schedule', { trains: valid });
+      appendAuditLog('system', 'Fahrplan importiert', `${valid.length} Züge geladen`);
+      return valid.length;
     },
-    [sbUser, stationConfig.stationName, fetchPublicData, appendAuditLog, notifyLocalTabs]
+    [dispatchMutation, appendAuditLog]
   );
 
   const value: StationContextValue = {
-    authReady,
+    authReady: true,
     authUser,
     currentUser,
-    userRole,
-    isAdmin,
-    isStaffOrAdmin,
-    authError,
-    supabaseSchemaMissing,
-    supabaseError,
-    retrySupabaseConnection,
-    signInWithEmail,
-    signUpWithEmail,
-    logout,
-    stationConfig,
-    trains,
-    lines,
-    announcements,
-    displays,
-    tickets,
-    ticketTemplates,
-    printers,
-    users,
-    roleGrants,
-    auditLogs,
+    userRole: 'admin',
+    isAdmin: true,
+    isStaffOrAdmin: true,
+
+    connectionStatus,
+    connectedDevices,
+    networkUrls,
+    deviceLabel,
+    setDeviceLabel,
+
+    stationConfig: snapshot.stationConfig,
+    trains: snapshot.trains,
+    lines: snapshot.lines,
+    announcements: snapshot.announcements,
+    displays: snapshot.displays,
+    tickets: snapshot.tickets,
+    ticketTemplates: snapshot.ticketTemplates,
+    printers: snapshot.printers,
+    users: [],
+    roleGrants: [],
+    auditLogs: snapshot.auditLogs,
     dataLoading,
+
     saveStationConfig,
     saveTrain,
     deleteTrain,

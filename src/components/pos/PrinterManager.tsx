@@ -14,7 +14,7 @@ import { buildDefaultTicketTemplates } from '../../lib/seedData';
 import type { TicketSale, TicketTemplate } from '../../types/station';
 
 export function PrinterManager() {
-  const { authUser, printers, ticketTemplates, savePrinter } = useStation();
+  const { printers, ticketTemplates, savePrinter } = useStation();
   const initialBtSupport = checkWebBluetoothSupport();
   const [btRuntimeBlocked, setBtRuntimeBlocked] = useState(false);
   const [btState, setBtState] = useState<BluetoothConnectionState>(() =>
@@ -29,8 +29,8 @@ export function PrinterManager() {
   }, []);
 
   const fallbackTemplates = useMemo(
-    () => buildDefaultTicketTemplates(authUser?.uid || 'sys') as TicketTemplate[],
-    [authUser?.uid]
+    () => buildDefaultTicketTemplates('local') as TicketTemplate[],
+    []
   );
   const availableTemplates = ticketTemplates.length > 0 ? ticketTemplates : fallbackTemplates;
   const activeTestTemplate =
@@ -56,21 +56,19 @@ export function PrinterManager() {
       const res = await connectBluetoothPrinter();
       setFeedback(res.message);
 
-      if (authUser) {
-        try {
-          await savePrinter({
-            id: lastSavedPrinter?.id || 'printer_bt_default',
-            name: res.deviceName,
-            connectionType: 'bluetooth',
-            paperFormat: 'thermal-80mm',
-            dpi: 203,
-            quality: 'standard',
-            isDefault: true,
-            bluetoothDeviceName: res.deviceName,
-          });
-        } catch {
-          // Optional DB persistence should not block pairing
-        }
+      try {
+        await savePrinter({
+          id: lastSavedPrinter?.id || 'printer_bt_default',
+          name: res.deviceName,
+          connectionType: 'bluetooth',
+          paperFormat: 'thermal-80mm',
+          dpi: 203,
+          quality: 'standard',
+          isDefault: true,
+          bluetoothDeviceName: res.deviceName,
+        });
+      } catch {
+        // Optional persistence should not block pairing
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Bluetooth-Verbindung fehlgeschlagen.';
@@ -118,7 +116,7 @@ export function PrinterManager() {
         templateId: activeTestTemplate.id,
         status: 'active',
         reprintCount: 0,
-        soldByUid: authUser?.uid || 'sys',
+        soldByUid: 'local',
       };
 
       const deviceName = await printTicketViaBluetooth(testTicket, activeTestTemplate);
@@ -126,7 +124,7 @@ export function PrinterManager() {
         `Testdruck mit Vorlage „${activeTestTemplate.name}“ erfolgreich an „${deviceName}“ gesendet.`
       );
 
-      if (authUser && lastSavedPrinter) {
+      if (lastSavedPrinter) {
         try {
           await savePrinter({
             ...lastSavedPrinter,

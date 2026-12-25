@@ -15,7 +15,6 @@ import {
   Sun,
   Trash2,
   TrainFront,
-  Users,
   Volume2,
 } from 'lucide-react';
 import { useStation } from '../../contexts/StationContext';
@@ -29,16 +28,14 @@ import {
   type TrainStatus,
   type VoicePresetId,
 } from '../../types/station';
-import { SupabaseAuthCard } from '../SupabaseModals';
 import {
   AuditLogAdminPanel,
   DisplaysAdminPanel,
   LinesAdminPanel,
   SettingsAdminPanel,
-  UsersAdminPanel,
 } from './AdminSubPanels';
 
-type AdminTab = 'trains' | 'lines' | 'announcements' | 'displays' | 'users' | 'settings' | 'logs';
+type AdminTab = 'trains' | 'lines' | 'announcements' | 'displays' | 'settings' | 'logs';
 
 interface SystemAdminViewProps {
   onBackToStart: () => void;
@@ -52,8 +49,8 @@ export function SystemAdminView({
   onToggleDarkMode,
 }: SystemAdminViewProps) {
   const {
-    authUser,
-    isAdmin,
+    connectionStatus,
+    connectedDevices,
     stationConfig,
     trains,
     lines,
@@ -311,47 +308,11 @@ export function SystemAdminView({
     }
   };
 
-  if (!authUser || !isAdmin) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-100 p-6 dark:bg-slate-950">
-        <div className="w-full max-w-md border border-slate-200 bg-white p-8 dark:border-slate-800 dark:bg-slate-900">
-          {authUser ? (
-            <>
-              <p className="text-xs font-semibold text-red-600">Leitstellen-Zugang</p>
-              <h1 className="mt-2 text-2xl font-bold text-slate-950 dark:text-white">
-                Systemverwaltung erfordert Administratorrechte
-              </h1>
-              <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
-                Sie sind aktuell als {authUser.email} angemeldet, besitzen jedoch keine
-                Administratorrolle.
-              </p>
-            </>
-          ) : (
-            <SupabaseAuthCard
-              title="Leitstellen-Anmeldung"
-              subtitle="Bitte melden Sie sich mit einem Administrator-Konto an, um Züge, Linien und Durchsagen zu steuern."
-            />
-          )}
-          <div className="mt-5 border-t border-slate-200 pt-4 dark:border-slate-800">
-            <button
-              type="button"
-              onClick={onBackToStart}
-              className="w-full border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-            >
-              Zurück zum Startmenü
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   const navItems: Array<{ id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'trains', label: 'Zugverkehr & Disposition', icon: TrainFront },
     { id: 'lines', label: 'Linienverwaltung', icon: GitBranch },
     { id: 'announcements', label: 'Durchsagenverwaltung', icon: Megaphone },
     { id: 'displays', label: 'Anzeigetafeln', icon: Monitor },
-    { id: 'users', label: 'Benutzer & Rechte', icon: Users },
     { id: 'settings', label: 'Einstellungen & Daten', icon: Settings },
     { id: 'logs', label: 'Ereignisprotokoll', icon: FileText },
   ];
@@ -417,6 +378,9 @@ export function SystemAdminView({
             </button>
             <span className="text-sm font-semibold text-slate-800 dark:text-slate-200">
               Systemverwaltung · {navItems.find((i) => i.id === tab)?.label}
+            </span>
+            <span className="hidden text-xs text-slate-500 sm:inline">
+              · {connectionStatus === 'connected' ? `Netzwerk aktiv (${connectedDevices} Gerät${connectedDevices === 1 ? '' : 'e'})` : 'Lokalmodus'}
             </span>
           </div>
 
@@ -1161,7 +1125,6 @@ export function SystemAdminView({
           )}
 
           {tab === 'displays' && <DisplaysAdminPanel />}
-          {tab === 'users' && <UsersAdminPanel />}
           {tab === 'settings' && <SettingsAdminPanel />}
           {tab === 'logs' && <AuditLogAdminPanel />}
         </main>

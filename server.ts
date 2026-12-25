@@ -1,9 +1,12 @@
 import 'dotenv/config';
 import express from 'express';
+import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
+import { WebSocket, WebSocketServer } from 'ws';
+import { LocalStationStore, getLanUrls } from './server/localStore.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
@@ -98,12 +101,14 @@ function setCachedTts(
 }
 
 async function startServer() {
+  const store = new LocalStationStore();
   const app = express();
-  app.use(express.json({ limit: '64kb' }));
+  app.use(express.json({ limit: '4mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
+      mode: 'local-network',
       ttsConfigured: Boolean(ttsAi),
       voices: Object.values(VOICE_PRESETS).map(({ id, label, description }) => ({
         id,
@@ -111,6 +116,19 @@ async function startServer() {
         description,
       })),
     });
+  });
+
+  app.get('/api/network-info', (_req, res) => {
+    const lanUrls = getLanUrls(PORT);
+    res.json({
+      port: PORT,
+      lanUrls,
+      primaryUrl: lanUrls[0] || `http://localhost:${PORT}`,
+    });
+  });
+
+  app.get('/api/state', (_req, res) => {
+    res.json(store.getSnapshot());
   });
 
   app.get('/api/tts/voices', (_req, res) => {
@@ -220,8 +238,79 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Station OS Server läuft auf http://0.0.0.0:${PORT}`);
+  const httpServer = http.createServer(app);
+  const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+
+  const broadcastJson = (msg: Record<string, unknown>) => {
+    const serialized = JSON.stringify(msg);
+    wss.clients.forEach((client) => {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(serialized);
+      }
+    });
+  };
+
+  const broadcastPresence = () => {
+    let count = 0;
+    wss.clients.forEach((client) => {
+      if (client.readyState === WebSocket.OPEN) count += 1;
+    });
+    broadcastJson({ type: 'presence:update', connectedClients: count });
+  };
+
+  wss.on('connection', (socket) => {
+    socket.send(
+      JSON.stringify({
+        type: 'sync:init',
+        payload: { state: store.getSnapshot() },
+        revision: store.getSnapshot().revision,
+      })
+    );
+    broadcastPresence();
+
+    socket.on('message', (raw) => {
+      try {
+        const parsed = JSON.parse(raw.toString('utf-8')) as {
+          type?: string;
+          payload?: Record<string, unknown>;
+          clientId?: string;
+        };
+        if (!parsed?.type) return;
+
+        if (parsed.type === 'sync:request') {
+          socket.send(
+            JSON.stringify({
+              type: 'sync:init',
+              payload: { state: store.getSnapshot() },
+              revision: store.getSnapshot().revision,
+            })
+          );
+          return;
+        }
+
+        const result = store.applyMutation(parsed.type, parsed.payload || {});
+        if (result) {
+          broadcastJson({
+            ...result,
+            originClientId: parsed.clientId || null,
+          });
+        }
+      } catch (err) {
+        console.error('WS-Nachricht ungültig:', err);
+      }
+    });
+
+    socket.on('close', () => {
+      broadcastPresence();
+    });
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    const lanUrls = getLanUrls(PORT);
+    console.log(`Station OS (Lokales Netzwerk, ohne Login) läuft auf http://localhost:${PORT}`);
+    if (lanUrls.length > 0) {
+      console.log(`Im selben WLAN/LAN erreichbar unter: ${lanUrls.join(', ')}`);
+    }
   });
 }
 
