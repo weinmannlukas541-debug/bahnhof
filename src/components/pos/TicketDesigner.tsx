@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Copy, Eye, EyeOff, ImagePlus, Plus, Printer, Save, Trash2 } from 'lucide-react';
 import { useStation } from '../../contexts/StationContext';
-import { printTicketViaBluetooth } from '../../lib/printService';
+import { printTicketViaA4Printer, printTicketViaBluetooth } from '../../lib/printService';
 import { buildDefaultTicketTemplates } from '../../lib/seedData';
 import type {
   PaperFormat,
@@ -241,6 +241,24 @@ export function TicketDesigner() {
             type="button"
             onClick={() => {
               setFeedback(null);
+              void printTicketViaA4Printer(SAMPLE_PREVIEW_TICKET, activeTpl as TicketTemplate)
+                .then(() =>
+                  setFeedback(`DIN-A4-Druckdialog für Vorlage „${activeTpl.name}“ geöffnet.`)
+                )
+                .catch((err) =>
+                  setFeedback(err instanceof Error ? err.message : 'A4-Druck fehlgeschlagen.')
+                );
+            }}
+            className="inline-flex items-center gap-1.5 border border-slate-300 bg-white px-3 py-2 text-sm font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800"
+          >
+            <Printer className="h-4 w-4" />
+            A4 drucken
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setFeedback(null);
               void printTicketViaBluetooth(SAMPLE_PREVIEW_TICKET, activeTpl as TicketTemplate)
                 .then((name) =>
                   setFeedback(
@@ -254,7 +272,7 @@ export function TicketDesigner() {
             className="inline-flex items-center gap-1.5 border border-slate-300 bg-white px-3 py-2 text-sm font-medium hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800"
           >
             <Printer className="h-4 w-4" />
-            Bluetooth Testdruck
+            Bluetooth drucken
           </button>
         </div>
       </div>

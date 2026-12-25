@@ -61,7 +61,7 @@ export function resolveElementDisplayText(
 
 export async function generateQrDataUrl(payload: string): Promise<string> {
   return QRCode.toDataURL(payload, {
-    width: 280,
+    width: 480,
     margin: 1,
     color: { dark: '#0F172A', light: '#FFFFFF' },
   });
@@ -72,8 +72,8 @@ export function generateBarcodeDataUrl(code: string): string {
   try {
     JsBarcode(canvas, code || 'DB-2026-000001', {
       format: 'CODE128',
-      width: 2,
-      height: 54,
+      width: 3,
+      height: 84,
       displayValue: false,
       margin: 0,
       background: '#FFFFFF',
@@ -212,10 +212,11 @@ function wrapLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number
 
 export async function renderTicketTemplateToCanvas(
   template: TicketTemplate,
-  ticket: Partial<TicketSale>
+  ticket: Partial<TicketSale>,
+  targetWidthOverride?: number
 ): Promise<HTMLCanvasElement> {
   const is58mm = template.paperFormat === 'thermal-58mm' || template.widthMm <= 62;
-  const targetWidth = is58mm ? 384 : 576;
+  const targetWidth = targetWidthOverride ?? (is58mm ? 384 : 576);
 
   const baseWidthPx = Math.max(80, (template.widthMm || 80) * 3.1);
   const baseHeightPx = Math.max(80, (template.heightMm || 160) * 3.1);
@@ -772,4 +773,170 @@ export async function printTicketViaBluetooth(
   }
 
   return deviceName;
+}
+
+// ---------------- NORMALER DRUCKER (DIN A4 SYSTEMDRUCKDIALOG) ----------------
+
+export type PrintMode = 'a4-printer' | 'bluetooth';
+export type A4Orientation = 'portrait' | 'landscape';
+
+const PRINT_MODE_KEY = 'station_os_print_mode';
+const A4_ORIENTATION_KEY = 'station_os_a4_orientation';
+const modeListeners = new Set<(mode: PrintMode) => void>();
+
+export function getSavedPrintMode(): PrintMode {
+  try {
+    const val = localStorage.getItem(PRINT_MODE_KEY);
+    if (val === 'bluetooth' || val === 'a4-printer') return val;
+  } catch {
+    // Ignore storage errors
+  }
+  return 'a4-printer';
+}
+
+export function setSavedPrintMode(mode: PrintMode): void {
+  try {
+    localStorage.setItem(PRINT_MODE_KEY, mode);
+  } catch {
+    // Ignore storage errors
+  }
+  modeListeners.forEach((cb) => cb(mode));
+}
+
+export function subscribePrintMode(listener: (mode: PrintMode) => void): () => void {
+  modeListeners.add(listener);
+  listener(getSavedPrintMode());
+  return () => {
+    modeListeners.delete(listener);
+  };
+}
+
+export function getSavedA4Orientation(): A4Orientation {
+  try {
+    const val = localStorage.getItem(A4_ORIENTATION_KEY);
+    if (val === 'portrait' || val === 'landscape') return val;
+  } catch {
+    // Ignore storage errors
+  }
+  return 'portrait';
+}
+
+export function setSavedA4Orientation(orientation: A4Orientation): void {
+  try {
+    localStorage.setItem(A4_ORIENTATION_KEY, orientation);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function printTicketViaA4Printer(
+  ticket: Partial<TicketSale>,
+  template: TicketTemplate,
+  orientation: A4Orientation = getSavedA4Orientation()
+): Promise<void> {
+  // High-resolution render matching the exact designer layout (incl. logos, images, QR, barcode)
+  const targetWidthPx = Math.min(2200, Math.max(1200, Math.round((template.widthMm || 210) * 8)));
+  const canvas = await renderTicketTemplateToCanvas(template, ticket, targetWidthPx);
+  const dataUrl = canvas.toDataURL('image/png');
+
+  const isLandscape = orientation === 'landscape';
+  const pageMaxW = isLandscape ? 277 : 190; // mm inside 10mm margins
+  const pageMaxH = isLandscape ? 190 : 277;
+  const rawW = template.widthMm || 210;
+  const rawH = template.heightMm || 148;
+  const fitScale = Math.min(1, pageMaxW / rawW, pageMaxH / rawH);
+  const printW = Math.round(rawW * fitScale * 10) / 10;
+  const printH = Math.round(rawH * fitScale * 10) / 10;
+
+  return new Promise((resolve, reject) => {
+    try {
+      const iframe = document.createElement('iframe');
+      iframe.setAttribute('aria-hidden', 'true');
+      iframe.style.position = 'fixed';
+      iframe.style.right = '0';
+      iframe.style.bottom = '0';
+      iframe.style.width = '0';
+      iframe.style.height = '0';
+      iframe.style.border = '0';
+      document.body.appendChild(iframe);
+
+      const doc = iframe.contentWindow?.document;
+      if (!doc || !iframe.contentWindow) {
+        iframe.remove();
+        reject(new Error('Druckvorschau konnte im Browser nicht geöffnet werden.'));
+        return;
+      }
+
+      const safeTitle = (ticket.ticketNumber || 'Fahrkarte').replace(/[<>"'&]/g, '');
+      const html = `<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <title>${safeTitle} – DIN A4 Druck</title>
+  <style>
+    @page {
+      size: A4 ${isLandscape ? 'landscape' : 'portrait'};
+      margin: 10mm;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #ffffff;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+    .sheet {
+      width: 100%;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      padding-top: 2mm;
+    }
+    img {
+      width: ${printW}mm;
+      height: ${printH}mm;
+      display: block;
+      object-fit: contain;
+    }
+  </style>
+</head>
+<body>
+  <div class="sheet">
+    <img id="ticket-img" src="${dataUrl}" alt="${safeTitle}" />
+  </div>
+</body>
+</html>`;
+
+      doc.open();
+      doc.write(html);
+      doc.close();
+
+      const img = doc.getElementById('ticket-img') as HTMLImageElement | null;
+      const triggerPrint = () => {
+        try {
+          iframe.contentWindow?.focus();
+          iframe.contentWindow?.print();
+          resolve();
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error('Druckdialog fehlgeschlagen.'));
+        } finally {
+          setTimeout(() => {
+            iframe.remove();
+          }, 1500);
+        }
+      };
+
+      if (img && !img.complete) {
+        img.onload = () => setTimeout(triggerPrint, 80);
+        img.onerror = () => {
+          iframe.remove();
+          reject(new Error('Fahrkartengrafik konnte nicht für den A4-Druck geladen werden.'));
+        };
+      } else {
+        setTimeout(triggerPrint, 80);
+      }
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error('A4-Druck fehlgeschlagen.'));
+    }
+  });
 }

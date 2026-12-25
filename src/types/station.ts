@@ -277,7 +277,7 @@ export interface TicketSale {
   updatedAt?: unknown;
 }
 
-export type PrinterConnectionType = 'bluetooth';
+export type PrinterConnectionType = 'bluetooth' | 'a4-printer';
 
 export interface PrinterProfile {
   id: string;

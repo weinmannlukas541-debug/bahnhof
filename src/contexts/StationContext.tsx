@@ -965,7 +965,7 @@ export function StationProvider({ children }: { children: React.ReactNode }) {
     async (printer: Omit<PrinterProfile, 'updatedBy' | 'updatedAt'>) => {
       const full: PrinterProfile = {
         ...printer,
-        connectionType: 'bluetooth',
+        connectionType: printer.connectionType === 'a4-printer' ? 'a4-printer' : 'bluetooth',
         updatedBy: deviceLabel,
         updatedAt: new Date().toISOString(),
       };

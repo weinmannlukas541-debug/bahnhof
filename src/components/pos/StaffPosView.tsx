@@ -16,9 +16,14 @@ import { useStation } from '../../contexts/StationContext';
 import {
   connectBluetoothPrinter,
   getBluetoothConnectionState,
+  getSavedPrintMode,
+  printTicketViaA4Printer,
   printTicketViaBluetooth,
+  setSavedPrintMode,
   subscribeBluetoothState,
+  subscribePrintMode,
   type BluetoothConnectionState,
+  type PrintMode,
 } from '../../lib/printService';
 import { buildDefaultTicketTemplates } from '../../lib/seedData';
 import type { TicketSale, TicketTemplate } from '../../types/station';
@@ -49,12 +54,18 @@ export function StaffPosView({ onBackToStart, darkMode, onToggleDarkMode }: Staf
   } = useStation();
 
   const [tab, setTab] = useState<PosTab>('sell');
+  const [printMode, setPrintMode] = useState<PrintMode>(() => getSavedPrintMode());
   const [btState, setBtState] = useState<BluetoothConnectionState>(() =>
     getBluetoothConnectionState()
   );
 
   useEffect(() => {
-    return subscribeBluetoothState(setBtState);
+    const unsubBt = subscribeBluetoothState(setBtState);
+    const unsubMode = subscribePrintMode(setPrintMode);
+    return () => {
+      unsubBt();
+      unsubMode();
+    };
   }, []);
 
   // Verkaufsmaske
@@ -167,15 +178,22 @@ export function StaffPosView({ onBackToStart, darkMode, onToggleDarkMode }: Staf
 
       if (mode === 'print') {
         try {
-          const printerName = await printTicketViaBluetooth(created, activeTemplate);
-          setSaleMessage(
-            `Fahrkarte ${created.ticketNumber} mit Vorlage „${activeTemplate.name}“ über „${printerName}“ gedruckt.`
-          );
+          if (printMode === 'a4-printer') {
+            await printTicketViaA4Printer(created, activeTemplate);
+            setSaleMessage(
+              `Fahrkarte ${created.ticketNumber} gebucht und im DIN-A4-Druckdialog geöffnet.`
+            );
+          } else {
+            const printerName = await printTicketViaBluetooth(created, activeTemplate);
+            setSaleMessage(
+              `Fahrkarte ${created.ticketNumber} mit Vorlage „${activeTemplate.name}“ über „${printerName}“ gedruckt.`
+            );
+          }
         } catch (printErr) {
           const printMsg =
-            printErr instanceof Error ? printErr.message : 'Bluetooth-Druck abgebrochen.';
+            printErr instanceof Error ? printErr.message : 'Druck abgebrochen.';
           setSaleMessage(
-            `Fahrkarte ${created.ticketNumber} gebucht. Bluetooth-Druck nicht ausgeführt: ${printMsg}`
+            `Fahrkarte ${created.ticketNumber} gebucht. Druck nicht ausgeführt: ${printMsg}`
           );
         }
       } else {
@@ -302,8 +320,8 @@ export function StaffPosView({ onBackToStart, darkMode, onToggleDarkMode }: Staf
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
               }`}
             >
-              <Bluetooth className="h-3.5 w-3.5" />
-              Bluetooth-Drucker
+              <Printer className="h-3.5 w-3.5" />
+              Drucker
             </button>
             <button
               type="button"
@@ -586,7 +604,11 @@ export function StaffPosView({ onBackToStart, darkMode, onToggleDarkMode }: Staf
                     className="inline-flex items-center gap-2 bg-red-600 px-5 py-2 text-sm font-bold text-white hover:bg-red-700 disabled:opacity-50"
                   >
                     <Printer className="h-4 w-4" />
-                    {selling ? 'Druckt...' : 'Verkaufen & Bluetooth drucken'}
+                    {selling
+                      ? 'Druckt...'
+                      : printMode === 'a4-printer'
+                        ? 'Verkaufen & A4 drucken'
+                        : 'Verkaufen & Bluetooth drucken'}
                   </button>
                 </div>
               </div>
@@ -614,19 +636,27 @@ export function StaffPosView({ onBackToStart, darkMode, onToggleDarkMode }: Staf
                     </select>
                   </div>
                   <div>
-                    <label className="block text-[11px] text-slate-500">Bluetooth-Drucker</label>
-                    <div className="mt-0.5 flex items-center justify-between gap-2 border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800">
-                      <span className="truncate font-medium">
-                        {btState.connected ? btState.deviceName : 'Nicht verbunden'}
-                      </span>
+                    <label className="block text-[11px] text-slate-500">Drucker</label>
+                    <select
+                      value={printMode}
+                      onChange={(e) => setSavedPrintMode(e.target.value as PrintMode)}
+                      className="mt-0.5 w-full border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800"
+                    >
+                      <option value="a4-printer">Normaler Drucker (DIN A4)</option>
+                      <option value="bluetooth">
+                        Bluetooth-Drucker{btState.connected ? ` (${btState.deviceName})` : ''}
+                      </option>
+                    </select>
+                    {printMode === 'bluetooth' && !btState.connected && (
                       <button
                         type="button"
                         onClick={() => void handleQuickConnectBluetooth()}
-                        className="shrink-0 font-semibold text-blue-600 hover:underline dark:text-blue-400"
+                        className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 hover:underline dark:text-blue-400"
                       >
-                        {btState.connected ? 'Wechseln' : 'Verbinden'}
+                        <Bluetooth className="h-3 w-3" />
+                        Bluetooth-Drucker verbinden
                       </button>
-                    </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -789,21 +819,33 @@ export function StaffPosView({ onBackToStart, darkMode, onToggleDarkMode }: Staf
                                     const tpl =
                                       availableTemplates.find((x) => x.id === t.templateId) ||
                                       activeTemplate;
-                                    await printTicketViaBluetooth(t, tpl);
-                                    await reprintTicket(t);
-                                    setSaleMessage(
-                                      `Fahrkarte ${t.ticketNumber} mit Vorlage „${tpl.name}“ erneut per Bluetooth gedruckt.`
-                                    );
+                                    if (printMode === 'a4-printer') {
+                                      await printTicketViaA4Printer(t, tpl);
+                                      await reprintTicket(t);
+                                      setSaleMessage(
+                                        `Fahrkarte ${t.ticketNumber} im DIN-A4-Druckdialog geöffnet.`
+                                      );
+                                    } else {
+                                      await printTicketViaBluetooth(t, tpl);
+                                      await reprintTicket(t);
+                                      setSaleMessage(
+                                        `Fahrkarte ${t.ticketNumber} mit Vorlage „${tpl.name}“ erneut per Bluetooth gedruckt.`
+                                      );
+                                    }
                                   } catch (err) {
                                     setSaleMessage(
                                       err instanceof Error
                                         ? err.message
-                                        : 'Bluetooth-Nachdruck fehlgeschlagen.'
+                                        : 'Nachdruck fehlgeschlagen.'
                                     );
                                   }
                                 })();
                               }}
-                              title="Über Bluetooth erneut drucken"
+                              title={
+                                printMode === 'a4-printer'
+                                  ? 'Auf DIN A4 erneut drucken'
+                                  : 'Über Bluetooth erneut drucken'
+                              }
                               className="inline-flex items-center gap-1 border border-slate-300 px-2.5 py-1 text-xs font-medium hover:bg-slate-50 dark:border-slate-700"
                             >
                               <RotateCcw className="h-3.5 w-3.5" />

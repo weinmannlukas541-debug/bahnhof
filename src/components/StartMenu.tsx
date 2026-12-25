@@ -284,7 +284,7 @@ export function StartMenu({ onSelectModule, darkMode, onToggleDarkMode }: StartM
               <ul className="mt-4 space-y-1.5 border-t border-slate-100 pt-4 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-400">
                 <li>· Verkaufsmaske mit Zuganbindung &amp; freier Preiswahl</li>
                 <li>· Visueller Drag-and-Drop-Fahrkartendesigner</li>
-                <li>· Direkter Bluetooth-Thermodruck (exakte Vorlage)</li>
+                <li>· Normaler Drucker (DIN A4) &amp; Bluetooth-Thermodruck</li>
               </ul>
             </div>
 
@@ -555,12 +555,13 @@ export function StartMenu({ onSelectModule, darkMode, onToggleDarkMode }: StartM
 
               <div>
                 <h3 className="font-semibold text-slate-950 dark:text-white">
-                  4. Bluetooth-Drucker mit eigener Vorlage
+                  4. Normaler Drucker (DIN A4) &amp; Bluetooth-Drucker
                 </h3>
                 <p className="mt-1">
-                  Gestalten Sie Ihre Fahrkarte im Designer inklusive eigenem Logo, Bildern und
-                  QR-Code. Unter <strong>Mitarbeiter-PC → Bluetooth-Drucker</strong> verbinden Sie
-                  Ihren Thermodrucker direkt per Web Bluetooth (Chrome oder Edge).
+                  Unter <strong>Mitarbeiter-PC → Drucker</strong> wählen Sie zwischen jedem normalen
+                  Drucker (DIN A4 Hoch- oder Querformat über den Systemdruckdialog) und einem
+                  Bluetooth-Thermodrucker (Web Bluetooth). Beide drucken Ihre gestaltete Vorlage
+                  inklusive Logo, Bildern und QR-Code.
                 </p>
               </div>
             </div>

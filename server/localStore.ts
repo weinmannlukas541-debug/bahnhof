@@ -348,7 +348,7 @@ export class LocalStationStore {
         if (!printer || !printer.id) return null;
         const nextPrinter: PrinterProfile = {
           ...printer,
-          connectionType: 'bluetooth',
+          connectionType: printer.connectionType === 'a4-printer' ? 'a4-printer' : 'bluetooth',
           updatedAt: now,
         };
         const idx = this.state.printers.findIndex((p) => p.id === printer.id);
